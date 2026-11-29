@@ -1,0 +1,49 @@
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_DATABASE: money_manager
+      MYSQL_USER: money_manager
+      MYSQL_PASSWORD: ${DB_PASSWORD:-change-this-database-password}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change-this-root-password}
+    ports:
+      - "3307:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$${MYSQL_ROOT_PASSWORD} --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: .
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      DB_URL: jdbc:mysql://mysql:3306/money_manager
+      DB_USERNAME: money_manager
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      OTP_ENABLED: ${OTP_ENABLED:-false}
+      OTP_HASH_SECRET: ${OTP_HASH_SECRET:-}
+      JWT_ACCESS_TOKEN_EXPIRY: ${JWT_ACCESS_TOKEN_EXPIRY:-15m}
+      JWT_REFRESH_TOKEN_EXPIRY: ${JWT_REFRESH_TOKEN_EXPIRY:-7d}
+      FRONTEND_ALLOWED_ORIGINS: ${FRONTEND_ALLOWED_ORIGINS:-http://localhost:3000}
+      PHONE_DEFAULT_REGION: ${PHONE_DEFAULT_REGION:-IN}
+      OTP_RESEND_COOLDOWN: ${OTP_RESEND_COOLDOWN:-1m}
+      OTP_REQUEST_WINDOW: ${OTP_REQUEST_WINDOW:-1h}
+      OTP_MAX_REQUESTS: ${OTP_MAX_REQUESTS:-5}
+      PENDING_REGISTRATION_EXPIRY: ${PENDING_REGISTRATION_EXPIRY:-30m}
+      SMS_PROVIDER: ${SMS_PROVIDER:-noop}
+      SMS_ENDPOINT: ${SMS_ENDPOINT:-}
+      SMS_API_KEY: ${SMS_API_KEY:-}
+      SERVER_PORT: ${SERVER_PORT:-8080}
+      APP_LOG_LEVEL: ${APP_LOG_LEVEL:-INFO}
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-dev}
+    ports:
+      - "${SERVER_PORT:-8080}:${SERVER_PORT:-8080}"
+
+volumes:
+  mysql_data:

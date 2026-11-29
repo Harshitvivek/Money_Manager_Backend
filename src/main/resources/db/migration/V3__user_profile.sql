@@ -1,0 +1,2 @@
+ALTER TABLE users ADD COLUMN display_name VARCHAR(100);
+ALTER TABLE users ADD COLUMN last_login_at TIMESTAMP(6);

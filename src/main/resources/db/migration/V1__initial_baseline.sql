@@ -1,0 +1,1 @@
+-- Initial baseline. Feature tables will be introduced by subsequent migrations.

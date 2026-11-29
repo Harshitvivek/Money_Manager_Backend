@@ -1,0 +1,32 @@
+# Maven output and local runtime data
+/target/
+/uploads/
+/logs/
+*.class
+*.log
+*.hprof
+hs_err_pid*
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Local private keys and keystores
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# IDE and OS files
+/.idea/
+/.vscode/
+/.settings/
+/.classpath
+/.project
+/.factorypath
+*.iml
+.DS_Store
+Thumbs.db
