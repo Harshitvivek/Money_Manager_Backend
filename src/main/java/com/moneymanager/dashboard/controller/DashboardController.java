@@ -6,6 +6,9 @@ import com.moneymanager.common.exception.ApiException;
 import com.moneymanager.common.exception.ErrorCode;
 import com.moneymanager.dashboard.dto.DashboardResponses.*;
 import com.moneymanager.dashboard.service.DashboardService;
+import com.moneymanager.group.dto.GroupReportDtos.DashboardActivityPage;
+import com.moneymanager.group.service.GroupReportService;
+import com.moneymanager.transaction.service.FinancialContractGuard;
 import java.time.Clock;
 import java.time.YearMonth;
 import java.util.List;
@@ -18,6 +21,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -28,10 +32,15 @@ public class DashboardController {
     private static final Logger log = LoggerFactory.getLogger(DashboardController.class);
     private final DashboardService dashboard;
     private final Clock clock;
+    private final FinancialContractGuard contractGuard;
+    private final GroupReportService groupReports;
 
-    public DashboardController(DashboardService dashboard, Clock dashboardClock) {
+    public DashboardController(DashboardService dashboard, Clock dashboardClock, FinancialContractGuard contractGuard,
+                              GroupReportService groupReports) {
         this.dashboard = dashboard;
         this.clock = dashboardClock;
+        this.contractGuard = contractGuard;
+        this.groupReports = groupReports;
     }
 
     @GetMapping("/summary")
@@ -45,8 +54,13 @@ public class DashboardController {
     }
 
     @GetMapping("/recent-transactions")
-    public ApiResponse<List<RecentTransaction>> recent(@AuthenticationPrincipal Long userId) {
-        return ApiResponse.success(dashboard.recent(requireUserId(userId)));
+    public ApiResponse<List<RecentTransaction>> recent(@AuthenticationPrincipal Long userId,
+            @RequestHeader(value = FinancialContractGuard.HEADER, required = false) String contract) {
+        Long owner = requireUserId(userId);
+        // Fixed ten-row view: gating on returned rows avoids an extra query while never exposing ON_BEHALF rows to old clients.
+        List<RecentTransaction> rows = dashboard.recent(owner);
+        contractGuard.requireReadable(contract, rows.stream().map(RecentTransaction::type).toList());
+        return ApiResponse.success(rows);
     }
 
     @GetMapping("/monthly-summary")
@@ -62,6 +76,12 @@ public class DashboardController {
     @GetMapping("/outstanding")
     public ApiResponse<Outstanding> outstanding(@AuthenticationPrincipal Long userId) {
         return ApiResponse.success(dashboard.outstanding(requireUserId(userId)));
+    }
+
+    @GetMapping("/group-activity")
+    public ApiResponse<DashboardActivityPage> groupActivity(@AuthenticationPrincipal Long userId,
+            @RequestParam(required = false) Integer page, @RequestParam(required = false) Integer size) {
+        return ApiResponse.success(groupReports.dashboardActivity(requireUserId(userId), page(page, size)));
     }
 
     @ExceptionHandler(DataAccessException.class)
@@ -88,5 +108,13 @@ public class DashboardController {
             throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.DASHBOARD_ACCESS_DENIED, "Access denied");
         }
         return userId;
+    }
+
+    private org.springframework.data.domain.Pageable page(Integer page, Integer size) {
+        int selectedPage = page == null ? 0 : page;
+        int selectedSize = size == null ? 10 : size;
+        if (selectedPage < 0 || selectedSize < 1 || selectedSize > 50)
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.BAD_REQUEST, "Invalid dashboard pagination");
+        return org.springframework.data.domain.PageRequest.of(selectedPage, selectedSize);
     }
 }

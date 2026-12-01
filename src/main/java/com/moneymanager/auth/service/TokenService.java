@@ -26,10 +26,10 @@ public class TokenService {
     private final boolean otpEnabled;
 
     public TokenService(RefreshTokenRepository tokens, UserRepository users, SecretService secrets, JwtService jwt,
-                        @Value("${app.jwt.refresh-token-expiry:7d}") Duration refreshExpiry,
+                        @Value("${app.jwt.refresh-token-expiry:24h}") Duration refreshExpiry,
                         @Value("${app.otp.enabled:false}") boolean otpEnabled) {
-        if (refreshExpiry.isNegative() || refreshExpiry.isZero()) {
-            throw new IllegalStateException("Refresh token expiry must be positive");
+        if (refreshExpiry == null || refreshExpiry.isNegative() || refreshExpiry.isZero()) {
+            throw new IllegalStateException("JWT_REFRESH_TOKEN_EXPIRY must be a positive duration");
         }
         this.tokens = tokens;
         this.users = users;

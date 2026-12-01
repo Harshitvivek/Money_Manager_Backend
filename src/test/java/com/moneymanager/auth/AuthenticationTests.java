@@ -14,6 +14,7 @@ import jakarta.servlet.http.Cookie;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -25,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -41,7 +43,8 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
-@SpringBootTest(properties = {"app.otp.enabled=true", "app.otp.resend-cooldown=0s", "app.otp.max-requests=3"})
+@SpringBootTest(properties = {"app.otp.enabled=true", "app.otp.resend-cooldown=0s", "app.otp.max-requests=3",
+        "JWT_ACCESS_TOKEN_EXPIRY=37m", "JWT_REFRESH_TOKEN_EXPIRY=9d"})
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
 @Import(AuthenticationTests.SmsTestConfig.class)
@@ -56,6 +59,7 @@ class AuthenticationTests {
     @Autowired private JdbcTemplate jdbc;
     @Autowired private PasswordEncoder passwords;
     @Autowired private TestSmsService sms;
+    @Value("${app.jwt.secret}") private String jwtSecret;
 
     @BeforeEach
     void cleanDatabase() {
@@ -159,10 +163,14 @@ class AuthenticationTests {
         Csrf csrf = csrf();
         MvcResult login = login(PASSWORD, csrf).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.tokenType").value("Bearer"))
+                .andExpect(jsonPath("$.data.expiresIn").value(2220))
                 .andExpect(jsonPath("$.data.user.mobileNumber").value(MOBILE))
                 .andReturn();
         String setCookie = login.getResponse().getHeader("Set-Cookie");
-        assertThat(setCookie).contains("__Host-refresh=", "Secure", "HttpOnly", "SameSite=None");
+        assertThat(setCookie).isNotNull();
+        assertThat(setCookie.startsWith("__Host-refresh=")).isTrue();
+        assertThat(Arrays.stream(setCookie.split(";")).skip(1).map(String::trim).toList())
+                .contains("Secure", "HttpOnly", "SameSite=None", "Path=/", "Max-Age=777600");
         String rawRefresh = refreshCookie(login).getValue();
         assertThat(jdbc.queryForObject("SELECT token_hash FROM refresh_tokens", String.class)).isNotEqualTo(rawRefresh);
         String access = json(login).path("data").path("accessToken").asText();
@@ -181,11 +189,11 @@ class AuthenticationTests {
         Long id = jdbc.queryForObject("SELECT id FROM users", Long.class);
         String expired = Jwts.builder().subject(id.toString()).issuedAt(Date.from(Instant.now().minusSeconds(120)))
                 .expiration(Date.from(Instant.now().minusSeconds(60)))
-                .signWith(Keys.hmacShaKeyFor("test-jwt-secret-not-for-production-123456".getBytes(StandardCharsets.UTF_8))).compact();
+                .signWith(Keys.hmacShaKeyFor(jwtSecret.getBytes(StandardCharsets.UTF_8))).compact();
         mvc.perform(get("/api/v1/private").header("Authorization", "Bearer " + expired))
                 .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.errorCode").value("INVALID_ACCESS_TOKEN"));
         String noExpiry = Jwts.builder().subject(id.toString())
-            .signWith(Keys.hmacShaKeyFor("test-jwt-secret-not-for-production-123456".getBytes(StandardCharsets.UTF_8))).compact();
+            .signWith(Keys.hmacShaKeyFor(jwtSecret.getBytes(StandardCharsets.UTF_8))).compact();
         mvc.perform(get("/api/v1/private").header("Authorization", "Bearer " + noExpiry))
             .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.errorCode").value("INVALID_ACCESS_TOKEN"));
     }
@@ -325,6 +333,18 @@ class AuthenticationTests {
                         .content(mapper.writeValueAsString(Map.of("mobileNumber", MOBILE, "password", PASSWORD))))
                 .andExpect(status().isForbidden()).andExpect(jsonPath("$.errorCode").value("FORBIDDEN"));
         mvc.perform(post(BASE + "/refresh")).andExpect(status().isForbidden());
+    }
+
+    @Test
+    void csrfCookieRemainsSecureAndHttpOnly() throws Exception {
+        MvcResult result = mvc.perform(get(BASE + "/csrf")).andExpect(status().isOk()).andReturn();
+        String setCookie = result.getResponse().getHeader("Set-Cookie");
+        assertThat(setCookie).isNotNull();
+        assertThat(setCookie.startsWith("__Host-XSRF-TOKEN=")).isTrue();
+        assertThat(Arrays.stream(setCookie.split(";")).skip(1).map(String::trim).toList())
+                .contains("Secure", "HttpOnly", "Path=/");
+        assertThat(result.getResponse().getCookie("__Host-XSRF-TOKEN").getAttribute("SameSite"))
+                .isEqualTo("None");
     }
 
     private void register() throws Exception {

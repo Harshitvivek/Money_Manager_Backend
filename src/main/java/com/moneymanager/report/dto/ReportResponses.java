@@ -37,7 +37,9 @@ public final class ReportResponses {
     public record LendingBorrowingReport(BigDecimal totalLent, BigDecimal totalBorrowed,
                                         BigDecimal totalReceivedThroughRepayments,
                                         BigDecimal totalRepaid, BigDecimal currentReceivable,
-                                        BigDecimal currentPayable, OutstandingPage outstanding) {}
+                                        BigDecimal currentPayable, OutstandingPage outstanding,
+                                        BigDecimal directPersonalReceivable, BigDecimal directPersonalPayable,
+                                        BigDecimal combinedReceivable, BigDecimal combinedPayable) {}
 
     public record OutstandingPage(List<OutstandingResponse> items, int page, int size,
                                   long totalElements, int totalPages) {}

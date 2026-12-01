@@ -5,6 +5,7 @@ import com.moneymanager.user.entity.User;
 import jakarta.persistence.*;
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.LocalDate;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
@@ -27,6 +28,8 @@ public class AccountEntry {
     private int revision;
     @Enumerated(EnumType.STRING) @Column(name = "entry_kind", nullable = false, length = 30)
     private EntryKind entryKind;
+    @Column(name = "effective_date")
+    private LocalDate effectiveDate;
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 }

@@ -6,11 +6,13 @@ import com.moneymanager.common.exception.ErrorCode;
 import com.moneymanager.transaction.dto.TransactionRequest;
 import com.moneymanager.transaction.dto.TransactionResponses.TransactionPage;
 import com.moneymanager.transaction.dto.TransactionResponses.TransactionResponse;
+import com.moneymanager.transaction.service.FinancialContractGuard;
 import com.moneymanager.transaction.service.TransactionService;
 import jakarta.validation.Valid;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -29,9 +31,11 @@ import org.springframework.web.bind.annotation.*;
 public class TransactionController {
     private static final Set<String> SORT_FIELDS = Set.of("id", "type", "amount", "transactionDate", "status", "createdAt", "updatedAt");
     private final TransactionService transactions;
+    private final FinancialContractGuard contractGuard;
 
-    public TransactionController(TransactionService transactions) {
+    public TransactionController(TransactionService transactions, FinancialContractGuard contractGuard) {
         this.transactions = transactions;
+        this.contractGuard = contractGuard;
     }
 
     @PostMapping
@@ -57,16 +61,24 @@ public class TransactionController {
     }
 
     @GetMapping("/{id}")
-    public ApiResponse<TransactionResponse> get(@AuthenticationPrincipal Long userId, @PathVariable Long id) {
-        return ApiResponse.success(transactions.get(requireUserId(userId), id));
+    public ApiResponse<TransactionResponse> get(@AuthenticationPrincipal Long userId, @PathVariable Long id,
+            @RequestHeader(value = FinancialContractGuard.HEADER, required = false) String contract) {
+        Long owner = requireUserId(userId);
+        contractGuard.requireReadable(owner, contract);
+        TransactionResponse response = transactions.get(owner, id);
+        contractGuard.requireReadable(contract, List.of(response.type()));
+        return ApiResponse.success(response);
     }
 
     @GetMapping("/recent")
     public ApiResponse<TransactionPage> recent(@AuthenticationPrincipal Long userId,
-                                                @RequestParam(defaultValue = "10") int size) {
+                                                @RequestParam(defaultValue = "10") int size,
+            @RequestHeader(value = FinancialContractGuard.HEADER, required = false) String contract) {
         Pageable pageable = pageable(0, size, "transactionDate", "desc");
-        return ApiResponse.success(transactions.list(requireUserId(userId), null, null, null, null, null,
-                null, null, null, pageable));
+        Long owner = requireUserId(userId);
+        contractGuard.requireReadable(owner, contract);
+        return ApiResponse.success(checked(contract, transactions.list(owner, null, null, null, null, null,
+                null, null, null, pageable)));
     }
 
     @GetMapping
@@ -82,12 +94,20 @@ public class TransactionController {
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size,
             @RequestParam(defaultValue = "transactionDate") String sortBy,
-            @RequestParam(defaultValue = "desc") String sortDirection) {
+            @RequestParam(defaultValue = "desc") String sortDirection,
+            @RequestHeader(value = FinancialContractGuard.HEADER, required = false) String contract) {
         if (search != null && search.length() > 200) {
             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.BAD_REQUEST, "Invalid transaction filters");
         }
-        return ApiResponse.success(transactions.list(requireUserId(userId), type, accountId, categoryId, fromDate, toDate,
-                minAmount, maxAmount, search, pageable(page, size, sortBy, sortDirection)));
+        Long owner = requireUserId(userId);
+        contractGuard.requireReadable(owner, contract);
+        return ApiResponse.success(checked(contract, transactions.list(owner, type, accountId, categoryId, fromDate, toDate,
+                minAmount, maxAmount, search, pageable(page, size, sortBy, sortDirection))));
+    }
+
+    private TransactionPage checked(String contract, TransactionPage page) {
+        contractGuard.requireReadable(contract, page.items().stream().map(TransactionResponse::type).toList());
+        return page;
     }
 
     private Pageable pageable(int page, int size, String sortBy, String sortDirection) {

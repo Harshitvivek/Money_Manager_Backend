@@ -31,32 +31,40 @@ public interface AccountEntryRepository extends JpaRepository<AccountEntry, Long
 
     List<AccountEntry> findByUserIdAndAccountIdOrderByIdAsc(Long userId, Long accountId);
 
-    @Query("select coalesce(sum(entry.signedAmount), 0) from AccountEntry entry "
+    @Query("select entry from AccountEntry entry join fetch entry.account where entry.user.id = :userId "
+            + "and entry.transaction.id in :transactionIds order by entry.id")
+    List<AccountEntry> findForTransactions(@Param("userId") Long userId,
+                                           @Param("transactionIds") java.util.Collection<Long> transactionIds);
+
+    /** Statement queries date each entry by its effective date; legacy entries (null) use the transaction date. */
+    String EFFECTIVE_DATE = "coalesce(entry.effectiveDate, transaction.transactionDate)";
+
+    @Query("select coalesce(sum(entry.signedAmount), 0) from AccountEntry entry join entry.transaction transaction "
             + "where entry.user.id = :userId and entry.account.id = :accountId "
-            + "and entry.transaction.transactionDate < :fromDate")
+            + "and " + EFFECTIVE_DATE + " < :fromDate")
     BigDecimal sumBeforeDate(@Param("userId") Long userId, @Param("accountId") Long accountId,
                              @Param("fromDate") LocalDate fromDate);
 
-    @Query("select coalesce(sum(entry.signedAmount), 0) from AccountEntry entry "
+    @Query("select coalesce(sum(entry.signedAmount), 0) from AccountEntry entry join entry.transaction transaction "
             + "where entry.user.id = :userId and entry.account.id = :accountId "
-            + "and entry.transaction.transactionDate >= :fromDate and entry.transaction.transactionDate <= :toDate")
+            + "and " + EFFECTIVE_DATE + " >= :fromDate and " + EFFECTIVE_DATE + " <= :toDate")
     BigDecimal sumForPeriod(@Param("userId") Long userId, @Param("accountId") Long accountId,
                             @Param("fromDate") LocalDate fromDate, @Param("toDate") LocalDate toDate);
 
     @Query("select entry from AccountEntry entry join fetch entry.transaction transaction "
             + "join fetch entry.account account where entry.user.id = :userId and entry.account.id = :accountId "
-            + "and transaction.transactionDate >= :fromDate and transaction.transactionDate <= :toDate "
-            + "order by transaction.transactionDate asc, transaction.createdAt asc, entry.id asc")
+            + "and " + EFFECTIVE_DATE + " >= :fromDate and " + EFFECTIVE_DATE + " <= :toDate "
+            + "order by " + EFFECTIVE_DATE + " asc, transaction.createdAt asc, entry.id asc")
     Page<AccountEntry> statementEntries(@Param("userId") Long userId, @Param("accountId") Long accountId,
                                         @Param("fromDate") LocalDate fromDate, @Param("toDate") LocalDate toDate,
                                         Pageable pageable);
 
     @Query("select coalesce(sum(entry.signedAmount), 0) from AccountEntry entry "
             + "join entry.transaction transaction where entry.user.id = :userId and entry.account.id = :accountId "
-            + "and transaction.transactionDate >= :fromDate and transaction.transactionDate <= :toDate "
-            + "and (transaction.transactionDate < :cutoffDate "
-            + "or (transaction.transactionDate = :cutoffDate and transaction.createdAt < :cutoffCreatedAt) "
-            + "or (transaction.transactionDate = :cutoffDate and transaction.createdAt = :cutoffCreatedAt and entry.id < :cutoffEntryId))")
+            + "and " + EFFECTIVE_DATE + " >= :fromDate and " + EFFECTIVE_DATE + " <= :toDate "
+            + "and (" + EFFECTIVE_DATE + " < :cutoffDate "
+            + "or (" + EFFECTIVE_DATE + " = :cutoffDate and transaction.createdAt < :cutoffCreatedAt) "
+            + "or (" + EFFECTIVE_DATE + " = :cutoffDate and transaction.createdAt = :cutoffCreatedAt and entry.id < :cutoffEntryId))")
     BigDecimal sumBeforeStatementEntry(@Param("userId") Long userId, @Param("accountId") Long accountId,
                                        @Param("fromDate") LocalDate fromDate, @Param("toDate") LocalDate toDate,
                                        @Param("cutoffDate") LocalDate cutoffDate,

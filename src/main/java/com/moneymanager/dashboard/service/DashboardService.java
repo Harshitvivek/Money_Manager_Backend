@@ -4,6 +4,10 @@ import com.moneymanager.account.entity.AccountGroup;
 import com.moneymanager.account.service.LedgerBalanceService;
 import com.moneymanager.account.service.LedgerBalanceService.AccountBalance;
 import com.moneymanager.dashboard.dto.DashboardResponses.*;
+import com.moneymanager.personal.service.PersonalOperationReader;
+import com.moneymanager.personal.service.PersonalOperationReader.Classification;
+import com.moneymanager.personal.service.PersonalDebtService;
+import com.moneymanager.personal.service.PersonalDebtService.DirectTotals;
 import com.moneymanager.repayment.service.RepaymentService;
 import com.moneymanager.repayment.service.RepaymentService.LoanTotals;
 import com.moneymanager.transaction.entity.TransactionType;
@@ -12,6 +16,7 @@ import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.YearMonth;
 import java.util.List;
+import java.util.Map;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
@@ -23,9 +28,14 @@ public class DashboardService {
     private final FinancialTransactionRepository transactions;
     private final RepaymentService repayments;
     private final Clock clock;
+    private final PersonalOperationReader personalOperations;
+    private final PersonalDebtService personalDebts;
 
     public DashboardService(LedgerBalanceService balances, FinancialTransactionRepository transactions,
-                            RepaymentService repayments, Clock dashboardClock) {
+                            RepaymentService repayments, Clock dashboardClock,
+                            PersonalOperationReader personalOperations, PersonalDebtService personalDebts) {
+        this.personalOperations = personalOperations;
+        this.personalDebts = personalDebts;
         this.balances = balances;
         this.transactions = transactions;
         this.repayments = repayments;
@@ -62,16 +72,29 @@ public class DashboardService {
 
     @Transactional(readOnly = true)
     public List<RecentTransaction> recent(Long userId) {
-        return transactions.recentForDashboard(userId, PageRequest.of(0, 10));
+        List<RecentTransaction> rows = transactions.recentForDashboard(userId, PageRequest.of(0, 10));
+        List<Long> operationIds = rows.stream().filter(row -> row.type() == TransactionType.ON_BEHALF)
+                .map(RecentTransaction::id).toList();
+        List<Long> paymentIds = rows.stream().filter(row -> row.type() == TransactionType.DEBT_PAYMENT)
+                .map(RecentTransaction::id).toList();
+        if (operationIds.isEmpty() && paymentIds.isEmpty()) return rows;
+        Map<Long, Classification> views = personalOperations.classify(userId, operationIds, paymentIds);
+        return rows.stream().map(row -> {
+            Classification view = views.get(row.id());
+            return view == null ? row : row.withOperation(view.operationId(), view.ownExpenseAmount(), view.components());
+        }).toList();
     }
 
     @Transactional(readOnly = true)
     public MonthlySummary monthly(Long userId, YearMonth period) {
         BigDecimal income = BigDecimal.ZERO;
         BigDecimal expenses = BigDecimal.ZERO;
-        for (Object[] row : transactions.monthlyTotals(userId, period.atDay(1), period.atEndOfMonth())) {
-            if (row[0] == TransactionType.INCOME) income = (BigDecimal) row[1];
-            if (row[0] == TransactionType.EXPENSE) expenses = (BigDecimal) row[1];
+        List<Object[]> totals = transactions.dashboardMonthlyTotals(userId, period.atDay(1), period.atEndOfMonth());
+        if (!totals.isEmpty()) {
+            Object[] row = totals.getFirst();
+            if (row[0] != null) income = (BigDecimal) row[0];
+            if (row[1] != null) expenses = (BigDecimal) row[1];
+            if (row[2] != null) expenses = expenses.add((BigDecimal) row[2]);
         }
         return new MonthlySummary(period.getYear(), period.getMonthValue(), income, expenses);
     }
@@ -79,7 +102,9 @@ public class DashboardService {
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public Outstanding outstanding(Long userId) {
         LoanTotals totals = repayments.loanTotals(userId);
+        DirectTotals direct = personalDebts.directTotals(userId);
         return new Outstanding(totals.lent(), totals.borrowed(), totals.received(), totals.repaid(),
-                totals.receivable(), totals.payable());
+                totals.receivable(), totals.payable(), direct.receivable(), direct.payable(),
+                totals.receivable().add(direct.receivable()), totals.payable().add(direct.payable()));
     }
 }

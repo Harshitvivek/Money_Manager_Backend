@@ -21,6 +21,12 @@ public class FinancialWriteRequest {
     private String payloadHash;
     @Column(name = "response_body", nullable = false, columnDefinition = "TEXT")
     private String responseBody;
+    @Column(name = "format_version", nullable = false)
+    private int formatVersion;
+    @Column(name = "operation_name", length = 60)
+    private String operationName;
+    @Column(name = "response_status")
+    private Integer responseStatus;
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 }

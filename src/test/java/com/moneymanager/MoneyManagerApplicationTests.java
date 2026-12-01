@@ -22,7 +22,7 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 
-@SpringBootTest
+@SpringBootTest(properties = "app.cors.allowed-origins=https://localhost:5173")
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
 @ExtendWith(OutputCaptureExtension.class)
@@ -42,7 +42,7 @@ class MoneyManagerApplicationTests {
             assertThat(connection.isValid(2)).isTrue();
             assertThat(connection.getMetaData().getDatabaseProductName()).isEqualTo("H2");
         }
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("7");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("18");
     }
 
     @Test
@@ -84,15 +84,21 @@ class MoneyManagerApplicationTests {
     @Test
     void configuredOriginCanMakeCorsRequests() throws Exception {
         mockMvc.perform(options("/api/v1/health")
-                        .header("Origin", "http://localhost:3000")
+                        .header("Origin", "https://localhost:5173")
                         .header("Access-Control-Request-Method", "GET"))
                 .andExpect(status().isOk())
-                .andExpect(header().string("Access-Control-Allow-Origin", "http://localhost:3000"));
+                .andExpect(header().string("Access-Control-Allow-Origin", "https://localhost:5173"))
+                .andExpect(header().string("Access-Control-Allow-Credentials", "true"));
         mockMvc.perform(options("/api/v1/transactions")
-                        .header("Origin", "http://localhost:3000")
+                        .header("Origin", "https://localhost:5173")
                         .header("Access-Control-Request-Method", "POST")
-                        .header("Access-Control-Request-Headers", "authorization,content-type,idempotency-key"))
+                        .header("Access-Control-Request-Headers", "authorization,content-type,x-csrf-token,idempotency-key"))
                 .andExpect(status().isOk())
+                .andExpect(header().string("Access-Control-Allow-Origin", "https://localhost:5173"))
+                .andExpect(header().string("Access-Control-Allow-Credentials", "true"))
+                .andExpect(header().string("Access-Control-Allow-Headers", matchesPattern("(?i).*authorization.*")))
+                .andExpect(header().string("Access-Control-Allow-Headers", matchesPattern("(?i).*content-type.*")))
+                .andExpect(header().string("Access-Control-Allow-Headers", matchesPattern("(?i).*x-csrf-token.*")))
                 .andExpect(header().string("Access-Control-Allow-Headers", matchesPattern("(?i).*idempotency-key.*")));
     }
 
@@ -105,5 +111,9 @@ class MoneyManagerApplicationTests {
                 .andExpect(jsonPath("$.success").value(false))
                 .andExpect(jsonPath("$.errorCode").value("FORBIDDEN"))
                 .andExpect(jsonPath("$.errors", nullValue()));
+        mockMvc.perform(options("/api/v1/health")
+                        .header("Origin", "http://localhost:5173")
+                        .header("Access-Control-Request-Method", "GET"))
+                .andExpect(status().isForbidden());
     }
 }

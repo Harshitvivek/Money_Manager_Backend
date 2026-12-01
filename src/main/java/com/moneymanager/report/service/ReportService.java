@@ -5,6 +5,9 @@ import com.moneymanager.account.entity.AccountGroup;
 import com.moneymanager.account.repository.AccountRepository;
 import com.moneymanager.common.exception.ApiException;
 import com.moneymanager.common.exception.ErrorCode;
+import com.moneymanager.personal.repository.PersonalReportingComponentRepository;
+import com.moneymanager.personal.service.PersonalDebtService;
+import com.moneymanager.personal.service.PersonalDebtService.DirectTotals;
 import com.moneymanager.repayment.dto.RepaymentResponses.OutstandingResponse;
 import com.moneymanager.repayment.service.RepaymentService;
 import com.moneymanager.repayment.service.RepaymentService.LoanTotals;
@@ -17,7 +20,10 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -31,9 +37,14 @@ public class ReportService {
     private final AccountEntryRepository entries;
     private final AccountRepository accounts;
     private final RepaymentService repayments;
+    private final PersonalReportingComponentRepository personalComponents;
+    private final PersonalDebtService personalDebts;
 
     public ReportService(FinancialTransactionRepository transactions, AccountEntryRepository entries,
-                         AccountRepository accounts, RepaymentService repayments) {
+                         AccountRepository accounts, RepaymentService repayments,
+                         PersonalReportingComponentRepository personalComponents, PersonalDebtService personalDebts) {
+        this.personalComponents = personalComponents;
+        this.personalDebts = personalDebts;
         this.transactions = transactions;
         this.entries = entries;
         this.accounts = accounts;
@@ -58,6 +69,11 @@ public class ReportService {
             expenses = (BigDecimal) expenseRows.getFirst()[0];
             expenseCount = ((Number) expenseRows.getFirst()[1]).longValue();
         }
+        List<Object[]> componentRows = personalComponents.currentExpenseTotals(userId, from, to);
+        if (!componentRows.isEmpty()) {
+            expenses = expenses.add((BigDecimal) componentRows.getFirst()[0]);
+            expenseCount += ((Number) componentRows.getFirst()[1]).longValue();
+        }
         return new MonthlySummaryReport(year, month, income, expenses, income.subtract(expenses), incomeCount + expenseCount);
     }
 
@@ -75,6 +91,7 @@ public class ReportService {
         }
         List<CategorySummaryItem> items = new ArrayList<>();
         List<Object[]> rows = transactions.categoryTotals(userId, type, from, to);
+        if (type == TransactionType.EXPENSE) rows = mergeComponentCategories(rows, personalComponents.currentCategoryTotals(userId, from, to));
         BigDecimal total = BigDecimal.ZERO;
         for (Object[] row : rows) {
             BigDecimal amount = (BigDecimal) row[2];
@@ -109,7 +126,7 @@ public class ReportService {
         if (!statement.getContent().isEmpty() && statement.getNumber() > 0) {
             AccountEntry first = statement.getContent().getFirst();
             running = running.add(entries.sumBeforeStatementEntry(userId, accountId, from, to,
-                    first.getTransaction().getTransactionDate(), first.getTransaction().getCreatedAt(), first.getId()));
+                    effectiveDate(first), first.getTransaction().getCreatedAt(), first.getId()));
         }
         List<AccountStatementItem> items = new ArrayList<>();
         for (AccountEntry entry : statement.getContent()) {
@@ -122,7 +139,7 @@ public class ReportService {
                 personMovement = movement.signum() > 0 ? "RECEIVABLE" : movement.signum() < 0 ? "PAYABLE" : "NONE";
             }
             items.add(new AccountStatementItem(entry.getId(), entry.getTransaction().getId(),
-                    entry.getTransaction().getType(), entry.getTransaction().getTransactionDate(),
+                    entry.getTransaction().getType(), effectiveDate(entry),
                     entry.getCreatedAt(), entry.getTransaction().getDescription(), movement, debit, credit,
                     personMovement, running));
         }
@@ -146,8 +163,34 @@ public class ReportService {
         List<OutstandingResponse> items = outstanding.items();
         OutstandingPage reportPage = new OutstandingPage(items, outstanding.page(), outstanding.size(),
                 outstanding.totalElements(), outstanding.totalPages());
+        DirectTotals direct = personalDebts.directTotals(userId);
         return new LendingBorrowingReport(totals.lent(), totals.borrowed(), totals.received(), totals.repaid(),
-                totals.receivable(), totals.payable(), reportPage);
+                totals.receivable(), totals.payable(), reportPage, direct.receivable(), direct.payable(),
+                totals.receivable().add(direct.receivable()), totals.payable().add(direct.payable()));
+    }
+
+    private static LocalDate effectiveDate(AccountEntry entry) {
+        return entry.getEffectiveDate() != null ? entry.getEffectiveDate() : entry.getTransaction().getTransactionDate();
+    }
+
+    /** Adds personal expense components to plain expense rows, keeping the amount-desc, name-asc order. */
+    private List<Object[]> mergeComponentCategories(List<Object[]> plain, List<Object[]> componentRows) {
+        if (componentRows.isEmpty()) return plain;
+        Map<Long, Object[]> merged = new LinkedHashMap<>();
+        for (Object[] row : plain) merged.put((Long) row[0], row.clone());
+        for (Object[] row : componentRows) {
+            Object[] existing = merged.get((Long) row[0]);
+            if (existing == null) {
+                merged.put((Long) row[0], row.clone());
+            } else {
+                existing[2] = ((BigDecimal) existing[2]).add((BigDecimal) row[2]);
+                existing[3] = ((Number) existing[3]).longValue() + ((Number) row[3]).longValue();
+            }
+        }
+        List<Object[]> result = new ArrayList<>(merged.values());
+        result.sort(Comparator.comparing((Object[] row) -> (BigDecimal) row[2]).reversed()
+                .thenComparing(row -> (String) row[1], String.CASE_INSENSITIVE_ORDER));
+        return result;
     }
 
     private void validateRange(LocalDate from, LocalDate to) {

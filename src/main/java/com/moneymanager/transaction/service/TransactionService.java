@@ -11,6 +11,8 @@ import com.moneymanager.category.entity.CategoryType;
 import com.moneymanager.category.repository.CategoryRepository;
 import com.moneymanager.common.exception.ApiException;
 import com.moneymanager.common.exception.ErrorCode;
+import com.moneymanager.personal.service.PersonalOperationReader;
+import com.moneymanager.personal.service.PersonalOperationReader.Classification;
 import com.moneymanager.repayment.dto.RepaymentRequest;
 import com.moneymanager.repayment.dto.RepaymentResponses.RepaymentResponse;
 import com.moneymanager.repayment.entity.Repayment;
@@ -64,12 +66,15 @@ public class TransactionService {
     private final RepaymentRepository repayments;
     private final LedgerBalanceService balances;
     private final ObjectMapper mapper;
+    private final PersonalOperationReader personalOperations;
 
     public TransactionService(UserRepository users, AccountRepository accounts, CategoryRepository categories,
                               FinancialTransactionRepository transactions, AccountEntryRepository entries,
                               TransactionRevisionRepository revisions, FinancialWriteRequestRepository writeRequests,
                               TransactionDependencyRepository dependencies, TransactionCategoryHistoryRepository categoryHistory,
-                              RepaymentRepository repayments, LedgerBalanceService balances, ObjectMapper mapper) {
+                              RepaymentRepository repayments, LedgerBalanceService balances, ObjectMapper mapper,
+                              PersonalOperationReader personalOperations) {
+        this.personalOperations = personalOperations;
         this.users = users;
         this.accounts = accounts;
         this.categories = categories;
@@ -242,7 +247,22 @@ public class TransactionService {
 
     @Transactional(readOnly = true)
     public TransactionResponse get(Long userId, Long transactionId) {
-        return response(transactions.findByIdAndUserId(transactionId, userId).orElseThrow(this::notFound));
+        return enrich(userId, List.of(response(transactions.findByIdAndUserId(transactionId, userId)
+                .orElseThrow(this::notFound)))).getFirst();
+    }
+
+    /** Adds the owner-only classified components to ON_BEHALF/DEBT_PAYMENT rows; other rows are returned unchanged. */
+    private List<TransactionResponse> enrich(Long userId, List<TransactionResponse> rows) {
+        List<Long> operationIds = rows.stream().filter(row -> row.type() == TransactionType.ON_BEHALF)
+                .map(TransactionResponse::id).toList();
+        List<Long> paymentIds = rows.stream().filter(row -> row.type() == TransactionType.DEBT_PAYMENT)
+                .map(TransactionResponse::id).toList();
+        if (operationIds.isEmpty() && paymentIds.isEmpty()) return rows;
+        Map<Long, Classification> views = personalOperations.classify(userId, operationIds, paymentIds);
+        return rows.stream().map(row -> {
+            Classification view = views.get(row.id());
+            return view == null ? row : row.withOperation(view.operationId(), view.ownExpenseAmount(), view.components());
+        }).toList();
     }
 
     @Transactional(readOnly = true)
@@ -280,7 +300,7 @@ public class TransactionService {
             return builder.and(predicates.toArray(Predicate[]::new));
         };
         Page<FinancialTransaction> page = transactions.findAll(specification, pageable);
-        return new TransactionPage(page.getContent().stream().map(this::response).toList(), page.getNumber(),
+        return new TransactionPage(enrich(userId, page.getContent().stream().map(this::response).toList()), page.getNumber(),
                 page.getSize(), page.getTotalElements(), page.getTotalPages());
     }
 
@@ -306,6 +326,10 @@ public class TransactionService {
             }
             case REPAYMENT_RECEIVED, REPAYMENT_MADE -> throw error(HttpStatus.BAD_REQUEST,
                     ErrorCode.INVALID_TRANSACTION_TYPE, "Repayments must use the repayment API");
+            case ON_BEHALF -> throw error(HttpStatus.BAD_REQUEST, ErrorCode.INVALID_TRANSACTION_TYPE,
+                    "Payments on behalf must use the personal expense operation API");
+            case DEBT_PAYMENT -> throw error(HttpStatus.BAD_REQUEST, ErrorCode.INVALID_TRANSACTION_TYPE,
+                    "Personal debt payments must use the personal debt API");
         }
         if (type == TransactionType.LEND || type == TransactionType.BORROW) {
             if (person == null) throw error(HttpStatus.BAD_REQUEST, ErrorCode.PERSON_ACCOUNT_REQUIRED, "Person account is required");
@@ -455,6 +479,7 @@ public class TransactionService {
         if (transaction.getStatus() == TransactionStatus.REVERSED)
             throw error(HttpStatus.CONFLICT, ErrorCode.TRANSACTION_ALREADY_REVERSED, "Transaction is already reversed");
         if (transaction.getType() == TransactionType.REPAYMENT_RECEIVED || transaction.getType() == TransactionType.REPAYMENT_MADE
+            || transaction.getType() == TransactionType.ON_BEHALF || transaction.getType() == TransactionType.DEBT_PAYMENT
             || dependencies.exists(userId, transaction.getId()))
             throw error(HttpStatus.CONFLICT, ErrorCode.TRANSACTION_HAS_DEPENDENCIES, "Transaction has financial dependencies");
     }
@@ -481,7 +506,7 @@ public class TransactionService {
         validateKey(key);
         FinancialWriteRequest previous = writeRequests.findByUserIdAndKeyHash(userId, hash(key)).orElse(null);
         if (previous == null) return null;
-        if (!previous.getPayloadHash().equals(hash(mapper.writeValueAsString(payload))))
+        if (previous.getFormatVersion() != 0 || !previous.getPayloadHash().equals(hash(mapper.writeValueAsString(payload))))
             throw error(HttpStatus.CONFLICT, mismatchCode, "Idempotency key was already used for a different request");
         return mapper.readValue(previous.getResponseBody(), responseType);
     }

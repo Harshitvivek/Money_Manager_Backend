@@ -17,13 +17,27 @@ public class JwtService {
     private final Duration accessExpiry;
 
     public JwtService(@Value("${app.jwt.secret}") String secret,
-                      @Value("${app.jwt.access-token-expiry:15m}") Duration accessExpiry) {
-        byte[] bytes = secret.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length < 32 || accessExpiry.isNegative() || accessExpiry.isZero()) {
-            throw new IllegalStateException("JWT_SECRET must be at least 32 bytes and expiry must be positive");
+                      @Value("${app.jwt.access-token-expiry:24h}") Duration accessExpiry) {
+        validateSigningSecret(secret);
+        if (accessExpiry == null || accessExpiry.isNegative() || accessExpiry.isZero()) {
+            throw new IllegalStateException("JWT_ACCESS_TOKEN_EXPIRY must be a positive duration");
         }
+        byte[] bytes = secret.getBytes(StandardCharsets.UTF_8);
         this.key = Keys.hmacShaKeyFor(bytes);
         this.accessExpiry = accessExpiry;
+    }
+
+    public static void validateSigningSecret(String secret) {
+        if (secret == null || secret.isBlank()) {
+            throw new IllegalStateException("JWT_SECRET is required and must be cryptographically random");
+        }
+        // A repeated key appears inside its doubled value with both ends removed.
+        if (secret.getBytes(StandardCharsets.UTF_8).length < 32
+                || secret.codePoints().distinct().limit(8).count() < 8
+                || (secret + secret).substring(1, secret.length() * 2 - 1).contains(secret)) {
+            throw new IllegalStateException("JWT_SECRET must be at least 32 UTF-8 bytes, use at least 8 distinct "
+                    + "characters, and not repeat a shorter pattern");
+        }
     }
 
     public String createAccessToken(Long userId) {

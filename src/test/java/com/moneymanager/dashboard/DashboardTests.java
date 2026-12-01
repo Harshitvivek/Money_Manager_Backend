@@ -306,7 +306,8 @@ class DashboardTests {
         assertThat(statistics.getPrepareStatementCount()).isLessThanOrEqualTo(3);
         statistics.clear();
         mvc.perform(get(DASHBOARD + "/outstanding").header("Authorization", bearer)).andExpect(status().isOk());
-        assertThat(statistics.getPrepareStatementCount()).isLessThanOrEqualTo(3);
+        // One constant aggregate for direct personal debts is added to the legacy loan queries.
+        assertThat(statistics.getPrepareStatementCount()).isLessThanOrEqualTo(4);
     }
 
     @Test

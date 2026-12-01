@@ -17,15 +17,28 @@ import org.springframework.data.repository.query.Param;
 public interface FinancialTransactionRepository extends JpaRepository<FinancialTransaction, Long>, JpaSpecificationExecutor<FinancialTransaction> {
     Optional<FinancialTransaction> findByIdAndUserId(Long id, Long userId);
 
+    boolean existsByUserIdAndType(Long userId, com.moneymanager.transaction.entity.TransactionType type);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     Optional<FinancialTransaction> findLockedByIdAndUserId(Long id, Long userId);
 
-        @Query("select transaction.type, sum(transaction.amount) from FinancialTransaction transaction "
-            + "where transaction.user.id = :userId and transaction.status = com.moneymanager.transaction.entity.TransactionStatus.POSTED "
-            + "and transaction.type in (com.moneymanager.transaction.entity.TransactionType.INCOME, com.moneymanager.transaction.entity.TransactionType.EXPENSE) "
-            + "and transaction.transactionDate >= :fromDate and transaction.transactionDate <= :toDate group by transaction.type")
-        List<Object[]> monthlyTotals(@Param("userId") Long userId, @Param("fromDate") LocalDate fromDate,
-                     @Param("toDate") LocalDate toDate);
+        /** One statement: posted income, posted EXPENSE and current own-expense components of personal operations. */
+        @Query("select (select sum(income.amount) from FinancialTransaction income where income.user.id = :userId "
+            + "and income.status = com.moneymanager.transaction.entity.TransactionStatus.POSTED "
+            + "and income.type = com.moneymanager.transaction.entity.TransactionType.INCOME "
+            + "and income.transactionDate >= :fromDate and income.transactionDate <= :toDate), "
+            + "(select sum(expense.amount) from FinancialTransaction expense where expense.user.id = :userId "
+            + "and expense.status = com.moneymanager.transaction.entity.TransactionStatus.POSTED "
+            + "and expense.type = com.moneymanager.transaction.entity.TransactionType.EXPENSE "
+            + "and expense.transactionDate >= :fromDate and expense.transactionDate <= :toDate), "
+            + "(select sum(component.amount) from PersonalReportingComponent component join component.operation operation "
+            + "where component.user.id = :userId "
+            + "and operation.status = com.moneymanager.transaction.entity.TransactionStatus.POSTED "
+            + "and component.revision = operation.revision "
+            + "and component.expenseDate >= :fromDate and component.expenseDate <= :toDate) "
+            + "from User owner where owner.id = :userId")
+        List<Object[]> dashboardMonthlyTotals(@Param("userId") Long userId, @Param("fromDate") LocalDate fromDate,
+                                             @Param("toDate") LocalDate toDate);
 
         @Query("select transaction.type, sum(transaction.amount) from FinancialTransaction transaction "
             + "where transaction.user.id = :userId and transaction.status = com.moneymanager.transaction.entity.TransactionStatus.POSTED "

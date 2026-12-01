@@ -6,6 +6,7 @@ import com.moneymanager.common.exception.ApiException;
 import com.moneymanager.common.exception.ErrorCode;
 import com.moneymanager.report.dto.ReportResponses.*;
 import com.moneymanager.report.service.ReportService;
+import com.moneymanager.transaction.service.FinancialContractGuard;
 import java.time.LocalDate;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -17,6 +18,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -26,9 +28,11 @@ import org.springframework.web.bind.annotation.RestController;
 public class ReportController {
     private static final Logger log = LoggerFactory.getLogger(ReportController.class);
     private final ReportService reports;
+    private final FinancialContractGuard contractGuard;
 
-    public ReportController(ReportService reports) {
+    public ReportController(ReportService reports, FinancialContractGuard contractGuard) {
         this.reports = reports;
+        this.contractGuard = contractGuard;
     }
 
     @GetMapping("/monthly-summary")
@@ -55,9 +59,14 @@ public class ReportController {
                                                                  @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate fromDate,
                                                                  @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate toDate,
                                                                  @RequestParam(defaultValue = "0") int page,
-                                                                 @RequestParam(defaultValue = "20") int size) {
+                                                                 @RequestParam(defaultValue = "20") int size,
+                                                                 @RequestHeader(value = FinancialContractGuard.HEADER, required = false) String contract) {
         validateRange(fromDate, toDate);
-        return ApiResponse.success(reports.accountStatement(requireUserId(userId), accountId, fromDate, toDate, page, size));
+        Long owner = requireUserId(userId);
+        contractGuard.requireReadable(owner, contract);
+        AccountStatementReport report = reports.accountStatement(owner, accountId, fromDate, toDate, page, size);
+        contractGuard.requireReadable(contract, report.transactions().items().stream().map(AccountStatementItem::transactionType).toList());
+        return ApiResponse.success(report);
     }
 
     @GetMapping("/lending-borrowing")

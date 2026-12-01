@@ -11,5 +11,4 @@ RUN addgroup --system money-manager && adduser --system --ingroup money-manager 
 COPY --from=build --chown=money-manager:money-manager /build/target/money-manager-backend-0.0.1-SNAPSHOT.jar app.jar
 USER money-manager
 EXPOSE 8080
-ENV SERVER_PORT=8080
 ENTRYPOINT ["java", "-jar", "/app/app.jar"]
