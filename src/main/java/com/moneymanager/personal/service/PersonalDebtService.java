@@ -13,9 +13,8 @@ import com.moneymanager.personal.dto.PersonalDebtResponses.*;
 import com.moneymanager.personal.entity.*;
 import com.moneymanager.personal.repository.PersonalDebtEventRepository;
 import com.moneymanager.personal.repository.PersonalDebtOriginRepository;
+import com.moneymanager.personal.repository.PersonalDebtPageReader;
 import com.moneymanager.personal.repository.PersonalDebtPaymentRepository;
-import com.moneymanager.repayment.dto.RepaymentResponses.OutstandingResponse;
-import com.moneymanager.repayment.service.RepaymentService;
 import com.moneymanager.transaction.entity.*;
 import com.moneymanager.transaction.repository.AccountEntryRepository;
 import com.moneymanager.transaction.repository.FinancialTransactionRepository;
@@ -28,15 +27,12 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
-import org.springframework.data.domain.Pageable;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
@@ -63,13 +59,13 @@ public class PersonalDebtService {
     private final TransactionDependencyRepository dependencies;
     private final LedgerBalanceService balances;
     private final FinancialIdempotencyStore idempotency;
-    private final RepaymentService repayments;
+    private final PersonalDebtPageReader debtPages;
 
     public PersonalDebtService(UserRepository users, AccountRepository accounts, FinancialTransactionRepository transactions,
                                AccountEntryRepository entries, PersonalDebtOriginRepository origins,
                                PersonalDebtEventRepository events, PersonalDebtPaymentRepository payments,
                                TransactionDependencyRepository dependencies, LedgerBalanceService balances,
-                               FinancialIdempotencyStore idempotency, RepaymentService repayments) {
+                               FinancialIdempotencyStore idempotency, PersonalDebtPageReader debtPages) {
         this.users = users;
         this.accounts = accounts;
         this.transactions = transactions;
@@ -80,7 +76,7 @@ public class PersonalDebtService {
         this.dependencies = dependencies;
         this.balances = balances;
         this.idempotency = idempotency;
-        this.repayments = repayments;
+        this.debtPages = debtPages;
     }
 
     public record DirectTotals(BigDecimal receivable, BigDecimal payable) {}
@@ -114,36 +110,7 @@ public class PersonalDebtService {
         } catch (IllegalArgumentException exception) {
             throw validation("originKind", "Origin kind must be DIRECT, GROUP or LEGACY_LOAN");
         }
-        List<PersonalDebt> all = new ArrayList<>();
-        if (originKind == null || originKind == OriginKind.DIRECT) {
-            Map<Long, Object[]> positions = new HashMap<>();
-            events.positionsForUser(userId).forEach(row -> positions.put((Long) row[0], row));
-            for (PersonalDebtOrigin origin : origins.findAllForUser(userId)) {
-                if (personAccountId != null && !personAccountId.equals(origin.getPersonAccount().getId())) continue;
-                Object[] row = positions.get(origin.getId());
-                all.add(direct(origin, row == null ? ZERO : (BigDecimal) row[1], row == null ? ZERO : (BigDecimal) row[2]));
-            }
-        }
-        if (originKind == null || originKind == OriginKind.LEGACY_LOAN) {
-            for (OutstandingResponse loan : repayments.outstanding(userId, null, personAccountId, null, null, null,
-                    Pageable.unpaged()).items()) {
-                BigDecimal signed = loan.type() == TransactionType.LEND ? loan.remainingAmount() : loan.remainingAmount().negate();
-                all.add(new PersonalDebt("loan:" + loan.originalTransactionId(), OriginKind.LEGACY_LOAN, null,
-                        loan.originalTransactionId(), loan.personAccountId(), loan.personAccountName(), null, null, null,
-                        null, direction(signed), loan.originalAmount(), signed, loan.transactionDate()));
-            }
-        }
-        List<PersonalDebt> filtered = all.stream()
-                .filter(debt -> open == null || open == (debt.signedOutstanding().signum() != 0))
-                .sorted(Comparator.comparing(PersonalDebt::transactionDate).reversed()
-                        .thenComparing(PersonalDebt::originKind)
-                        .thenComparing(PersonalDebt::transactionId, Comparator.reverseOrder())
-                        .thenComparing(PersonalDebt::debtRef))
-                .toList();
-        int from = (int) Math.min((long) page * size, filtered.size());
-        int to = Math.min(from + size, filtered.size());
-        return new PersonalDebtPage(filtered.subList(from, to), page, size, filtered.size(),
-                (filtered.size() + size - 1) / size);
+        return debtPages.list(userId, personAccountId, open, originKind, page, size);
     }
 
     @Transactional(readOnly = true)

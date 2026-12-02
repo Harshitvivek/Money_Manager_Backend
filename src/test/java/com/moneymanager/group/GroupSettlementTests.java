@@ -112,6 +112,14 @@ class GroupSettlementTests {
         JsonNode confirmed = data(respond(bob, "c1", groupId, s1, "confirm", 0, ab).andExpect(status().isOk()));
         assertThat(confirmed.path("revision").longValue()).isEqualTo(1);
         assertThat(confirmed.path("receiptId").isNumber()).isTrue();
+        mvc.perform(post("/api/v1/financial-write-recovery/resolve").header("Authorization", bob.bearer())
+                .header("Idempotency-Key", "c1")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.outcome").value("RECORDED"));
+        JsonNode replay = data(respond(bob, "c1", groupId, s1, "confirm", 0, ab).andExpect(status().isOk()));
+        assertThat(replay.path("receiptId").longValue()).isEqualTo(confirmed.path("receiptId").longValue());
+        respond(bob, "c1", groupId, s1, "confirm", 1, ab).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.errorCode").value("IDEMPOTENCY_PAYLOAD_MISMATCH"));
+        assertThat(count("group_settlement_receipts")).isEqualTo(1);
         assertThat(nets(alice, groupId)).containsExactly("-200.00", "500.00", "-300.00");
         assertThat(count("group_financial_events")).isEqualTo(events + 1);
         respond(bob, "c1-again", groupId, s1, "confirm", 0, ab).andExpect(status().isConflict())
@@ -416,6 +424,17 @@ class GroupSettlementTests {
         // Shared-pair fields are rejected on a business position.
         propose(bob, "shape", groupId, shared(claim, b, c, "1")).andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.errors.employeeMembershipId").exists());
+
+        long expenseId = jdbc.queryForObject("SELECT id FROM group_expenses WHERE group_id = ?", Long.class, groupId);
+        createClaim(carol, groupId, "250");
+        correct(bob, "claim-credit", groupId, expenseId, 0,
+                Map.of("amount", new BigDecimal("700"), "transactionDate", "2026-01-10", "description", "Taxi"))
+                .andExpect(status().isOk());
+        balances = balances(alice, groupId);
+        assertThat(balances.path("business").path("totalLiability").decimalValue()).isEqualByComparingTo("250");
+        assertThat(balances.path("business").path("totalReceivable").decimalValue()).isEqualByComparingTo("300");
+        assertThat(balances.path("business").path("netOutstanding").decimalValue()).isEqualByComparingTo("50");
+        assertThat(businessSum(balances)).isEqualByComparingTo("0");
     }
 
     @Test

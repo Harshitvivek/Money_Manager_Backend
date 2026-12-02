@@ -135,11 +135,11 @@ public class AuthService {
     @Transactional
     public TokenService.IssuedTokens login(LoginRequest request) {
         String mobile = phones.normalize(request.mobileNumber());
-        User found = users.findByMobileNumber(mobile).orElse(null);
-        if (found == null) {
+        Long userId = users.findIdByMobileNumber(mobile).orElse(null);
+        if (userId == null) {
             throw failure(HttpStatus.UNAUTHORIZED, ErrorCode.INVALID_CREDENTIALS, "Invalid credentials");
         }
-        User user = users.findByIdForUpdate(found.getId()).orElseThrow();
+        User user = users.findByIdForUpdate(userId).orElseThrow();
         if (!passwords.matches(request.password(), user.getPasswordHash())) {
             throw failure(HttpStatus.UNAUTHORIZED, ErrorCode.INVALID_CREDENTIALS, "Invalid credentials");
         }
@@ -173,8 +173,8 @@ public class AuthService {
         requireOtp();
         String mobile = phones.normalize(request.mobileNumber());
         validatePassword(request.newPassword(), request.confirmPassword());
-        User found = users.findByMobileNumber(mobile).orElse(null);
-        User user = found == null ? null : users.findByIdForUpdate(found.getId()).orElse(null);
+        Long userId = users.findIdByMobileNumber(mobile).orElse(null);
+        User user = userId == null ? null : users.findByIdForUpdate(userId).orElse(null);
         try {
             otps.verify(mobile, OtpService.PASSWORD_RESET, request.otp());
             if (user == null || !user.isMobileVerified()) {
@@ -185,7 +185,7 @@ public class AuthService {
         }
         user.setPasswordHash(passwords.encode(request.newPassword()));
         user.setUpdatedAt(Instant.now());
-        refreshTokens.revokeAll(user.getId(), Instant.now());
+        revokeAllSessions(user);
     }
 
     @Transactional
@@ -198,14 +198,19 @@ public class AuthService {
         }
         user.setPasswordHash(passwords.encode(request.newPassword()));
         user.setUpdatedAt(Instant.now());
-        refreshTokens.revokeAll(userId, Instant.now());
+        revokeAllSessions(user);
     }
 
     @Transactional
     public void logoutAll(Long userId) {
-        users.findByIdForUpdate(userId).orElseThrow(() ->
+        User user = users.findByIdForUpdate(userId).orElseThrow(() ->
                 failure(HttpStatus.UNAUTHORIZED, ErrorCode.INVALID_ACCESS_TOKEN, "Invalid access token"));
-        refreshTokens.revokeAll(userId, Instant.now());
+        revokeAllSessions(user);
+    }
+
+    private void revokeAllSessions(User user) {
+        user.setAuthenticationVersion(Math.incrementExact(user.getAuthenticationVersion()));
+        refreshTokens.revokeAll(user.getId(), Instant.now());
     }
 
     private void requireOtp() {

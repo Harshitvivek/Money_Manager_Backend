@@ -7734,11 +7734,77 @@
           ]
         },
         {
+          "name": "Search group members including former members",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/groups/{{groupId}}/members?search={{groupUsername}}&page=0&size=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "groups",
+                "{{groupId}}",
+                "members"
+              ],
+              "query": [
+                {
+                  "key": "search",
+                  "value": "{{groupUsername}}"
+                },
+                {
+                  "key": "page",
+                  "value": "0"
+                },
+                {
+                  "key": "size",
+                  "value": "20"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "X-Financial-Contract",
+                "value": "2"
+              }
+            ],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Search group members including former members\", function () {",
+                  "  pm.response.to.have.status(200);",
+                  "  const result = pm.response.json();",
+                  "  pm.expect(result.success).to.equal(true);",
+                  "  pm.expect(result.timestamp).to.be.a(\"string\");",
+                  "  pm.expect(result.data.items.some(member => member.username === pm.environment.get(\"groupUsername\"))).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "Read group category",
           "request": {
             "method": "GET",
             "url": {
-              "raw": "{{baseUrl}}/api/v1/groups/{{groupId}}/categories?status=ACTIVE&page=0&size=20",
+              "raw": "{{baseUrl}}/api/v1/groups/{{groupId}}/categories?status=ACTIVE&search=Food&page=0&size=20",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -7753,6 +7819,10 @@
                 {
                   "key": "status",
                   "value": "ACTIVE"
+                },
+                {
+                  "key": "search",
+                  "value": "Food"
                 },
                 {
                   "key": "page",

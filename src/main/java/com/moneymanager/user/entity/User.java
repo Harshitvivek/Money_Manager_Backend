@@ -28,4 +28,6 @@ public class User {
     private String displayName;
     @Column(name = "last_login_at")
     private Instant lastLoginAt;
+    @Column(name = "authentication_version", nullable = false)
+    private long authenticationVersion;
 }

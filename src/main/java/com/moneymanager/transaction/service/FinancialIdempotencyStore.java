@@ -5,6 +5,7 @@ import com.moneymanager.common.exception.ErrorCode;
 import com.moneymanager.transaction.entity.FinancialWriteRequest;
 import com.moneymanager.transaction.repository.FinancialWriteRequestRepository;
 import com.moneymanager.user.entity.User;
+import com.moneymanager.user.repository.UserRepository;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -14,6 +15,7 @@ import java.util.Optional;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
@@ -25,15 +27,48 @@ import tools.jackson.databind.ObjectMapper;
 @Component
 public class FinancialIdempotencyStore {
     public static final int FORMAT_VERSION = 1;
+    private static final String ABANDONED_OPERATION = "financial.recovery.abandoned.v1";
     private final FinancialWriteRequestRepository writeRequests;
     private final ObjectMapper mapper;
+    private final UserRepository users;
 
-    public FinancialIdempotencyStore(FinancialWriteRequestRepository writeRequests, ObjectMapper mapper) {
+    public FinancialIdempotencyStore(FinancialWriteRequestRepository writeRequests, ObjectMapper mapper,
+                                     UserRepository users) {
         this.writeRequests = writeRequests;
         this.mapper = mapper;
+        this.users = users;
     }
 
     public record StoredResponse(int status, String body) {}
+
+    public record RecoveryResult(String outcome) {}
+
+    /**
+     * The marker prevents a request still waiting to acquire the user's lock from committing after recovery.
+     * An occupied key is not enough to prove that it belongs to the caller's saved payload: retry must verify that.
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public RecoveryResult resolve(Long userId, String key) {
+        validateKey(key);
+        User user = users.findByIdForUpdate(userId).orElseThrow(() ->
+                new ApiException(HttpStatus.FORBIDDEN, ErrorCode.TRANSACTION_ACCESS_DENIED, "Access denied"));
+        FinancialWriteRequest previous = writeRequests.findByUserIdAndKeyHash(userId, sha256(key)).orElse(null);
+        if (previous != null) {
+            return new RecoveryResult(ABANDONED_OPERATION.equals(previous.getOperationName())
+                    ? "NOT_APPLIED" : "RECORDED");
+        }
+        FinancialWriteRequest marker = new FinancialWriteRequest();
+        marker.setUser(user);
+        marker.setKeyHash(sha256(key));
+        marker.setPayloadHash(sha256(ABANDONED_OPERATION));
+        marker.setFormatVersion(FORMAT_VERSION);
+        marker.setOperationName(ABANDONED_OPERATION);
+        marker.setResponseStatus(HttpStatus.OK.value());
+        marker.setResponseBody("{}");
+        marker.setCreatedAt(Instant.now());
+        writeRequests.saveAndFlush(marker);
+        return new RecoveryResult("NOT_APPLIED");
+    }
 
     public static void validateKey(String key) {
         if (key == null || !key.matches("[A-Za-z0-9._:-]{1,128}"))
@@ -42,6 +77,11 @@ public class FinancialIdempotencyStore {
 
     public String fingerprint(Object canonicalPayload) {
         return sha256(mapper.writeValueAsString(canonicalPayload));
+    }
+
+    public boolean hasRecord(Long userId, String key) {
+        return userId != null && key != null && key.matches("[A-Za-z0-9._:-]{1,128}")
+                && writeRequests.findByUserIdAndKeyHash(userId, sha256(key)).isPresent();
     }
 
     /** Must run after the user's row lock is held so concurrent same-key requests are serialized. */

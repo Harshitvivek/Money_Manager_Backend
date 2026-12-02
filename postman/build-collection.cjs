@@ -257,7 +257,9 @@ csrf(); login();
 add('Capabilities include shared expenses', 'GET', 'capabilities', { check: 'pm.expect(result.data.groupSharedExpenses).to.equal(true); pm.expect(result.data.groupFinancials).to.equal(result.data.groupSharedExpenses === true && result.data.groupBusinessExpenses === true && result.data.groupSettlements === true);' });
 add('Read group revision and my membership', 'GET', 'groups/{{groupId}}',
   { check: 'pm.environment.set("groupRevision", result.data.revision); pm.environment.set("myMembershipId", result.data.myMembership.id);' });
-add('Read group category', 'GET', 'groups/{{groupId}}/categories?status=ACTIVE&page=0&size=20',
+add('Search group members including former members', 'GET', 'groups/{{groupId}}/members?search={{groupUsername}}&page=0&size=20',
+  { check: 'pm.expect(result.data.items.some(member => member.username === pm.environment.get("groupUsername"))).to.equal(true);' });
+add('Read group category', 'GET', 'groups/{{groupId}}/categories?status=ACTIVE&search=Food&page=0&size=20',
   { check: 'pm.expect(result.data.items.length).to.be.above(0); pm.environment.set("groupCategoryId", result.data.items[0].id);' });
 const expenseBody = { expectedGroupRevision: '#groupRevision', amount: 250.00, transactionDate: '2026-01-10', description: 'Postman snacks',
   groupCategoryId: '#groupCategoryId', split: { method: 'EQUAL', participants: [{ membershipId: '#myMembershipId' }] } };

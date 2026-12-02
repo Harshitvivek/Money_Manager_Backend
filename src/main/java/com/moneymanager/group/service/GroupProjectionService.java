@@ -15,6 +15,7 @@ import com.moneymanager.common.dto.ApiResponse;
 import com.moneymanager.common.exception.ApiException;
 import com.moneymanager.common.exception.ErrorCode;
 import com.moneymanager.group.dto.GroupExpenseDtos.GroupWriteAck;
+import com.moneymanager.group.dto.GroupProjectionDtos;
 import com.moneymanager.group.dto.GroupProjectionDtos.PartyMapping;
 import com.moneymanager.group.dto.GroupProjectionDtos.PendingItem;
 import com.moneymanager.group.dto.GroupProjectionDtos.PrivateEffect;
@@ -155,53 +156,109 @@ public class GroupProjectionService {
         return enabled;
     }
 
+    private record SourceKey(String kind, Long id) {}
+    private record BacklogRow(SourceKey source, Long groupId, Long accepted, Long latest,
+                              Long projectionRevision, String state, SourceKey postingSource,
+                              String groupName, String sourceLabel) {}
+
     @Transactional(readOnly = true)
-    public ProjectionPage list(Long userId, Long groupId, String state, int page, int size) {
+    public ProjectionPage list(Long userId, Long groupId, String state, int page, int size, boolean includeSourceLabels) {
         requireUser(userId);
         if (page < 0 || size < 1 || size > 100)
             throw bad("page", "Page must be non-negative and size must be from 1 to 100");
         if (state != null && !Set.of("NOT_TRACKING", "CURRENT", "REVIEW_REQUIRED", "AWAITING_ACCOUNT").contains(state))
             throw bad("state", "Invalid reconciliation state");
         if (groupId != null) access.access(groupId, userId);
-        String filter = " WHERE i.user_id = ?" + (groupId == null ? "" : " AND i.group_id = ?")
-                + (state == null ? "" : " AND i.status = ?");
+        String sourceFilter = "i.user_id = ?" + (groupId == null ? "" : " AND i.group_id = ?");
+        String resolved = """
+                WITH ranked AS (
+                  SELECT i.*, ROW_NUMBER() OVER (
+                    PARTITION BY i.user_id, i.source_kind, i.source_id
+                    ORDER BY i.source_revision DESC, i.id DESC) AS source_rank
+                  FROM personal_group_reconciliation_items i WHERE
+                """ + sourceFilter + """
+                ), resolved AS (
+                  SELECT i.id, i.source_kind, i.source_id, i.group_id,
+                    COALESCE(e.revision, i.source_revision) AS latest_revision,
+                    h.accepted_source_revision, h.projection_revision,
+                    c.original_receipt_id, g.name AS group_name, g.group_type,
+                    e.description AS expense_description, e.expense_kind,
+                    r.transaction_date AS receipt_date, r.settlement_id,
+                    CASE
+                      WHEN h.id IS NULL THEN 'NOT_TRACKING'
+                      WHEN i.source_kind='COMPENSATION' THEN
+                        CASE WHEN i.status='ACCEPTED' THEN 'CURRENT' ELSE 'REVIEW_REQUIRED' END
+                      WHEN i.status='AWAITING_ACCOUNT' OR h.state='AWAITING_ACCOUNT' THEN 'AWAITING_ACCOUNT'
+                      WHEN h.accepted_source_revision < COALESCE(e.revision, i.source_revision)
+                        OR i.status='REVIEW_REQUIRED' THEN 'REVIEW_REQUIRED'
+                      ELSE 'CURRENT'
+                    END AS display_state
+                  FROM ranked i
+                  JOIN expense_groups g ON g.id=i.group_id
+                  LEFT JOIN group_expenses e ON i.source_kind='EXPENSE' AND e.id=i.source_id
+                    AND e.group_id=i.group_id
+                  LEFT JOIN group_settlement_compensations c ON i.source_kind='COMPENSATION'
+                    AND c.id=i.source_id AND c.group_id=i.group_id
+                  LEFT JOIN group_settlement_receipts r ON r.group_id=i.group_id
+                    AND r.id=CASE WHEN i.source_kind='SETTLEMENT' THEN i.source_id
+                                  WHEN i.source_kind='COMPENSATION' THEN c.original_receipt_id ELSE NULL END
+                  LEFT JOIN personal_group_projection_heads h ON h.user_id=i.user_id
+                    AND h.source_kind=CASE WHEN i.source_kind='COMPENSATION' THEN 'SETTLEMENT' ELSE i.source_kind END
+                    AND h.source_id=CASE WHEN i.source_kind='COMPENSATION' THEN c.original_receipt_id ELSE i.source_id END
+                  WHERE i.source_rank=1
+                )
+                """;
+        String filter = state == null ? "" : " WHERE display_state = ?";
         List<Object> args = new ArrayList<>();
         args.add(userId);
         if (groupId != null) args.add(groupId);
         if (state != null) args.add(state);
-        Long total = jdbc.queryForObject("SELECT COUNT(*) FROM personal_group_reconciliation_items i" + filter,
-                Long.class, args.toArray());
+        Long total = jdbc.queryForObject(resolved + "SELECT COUNT(*) FROM resolved" + filter, Long.class, args.toArray());
         args.add(size);
         args.add((long) page * size);
-        List<ProjectionItem> items = jdbc.query("""
-                SELECT i.source_kind, i.source_id, i.group_id, i.source_revision, i.item_kind, i.status,
-                       i.private_error, h.accepted_source_revision, h.projection_revision, h.state
-                FROM personal_group_reconciliation_items i
-                LEFT JOIN personal_group_projection_heads h ON h.user_id=i.user_id
-                  AND h.source_kind=CASE WHEN i.source_kind='COMPENSATION' THEN 'SETTLEMENT' ELSE i.source_kind END
-                  AND h.source_id=CASE WHEN i.source_kind='COMPENSATION' THEN
-                    (SELECT c.original_receipt_id FROM group_settlement_compensations c WHERE c.id=i.source_id)
-                    ELSE i.source_id END
-                """ + filter + " ORDER BY i.id DESC LIMIT ? OFFSET ?", (rs, row) -> {
-            String sourceKind = rs.getString("source_kind");
-            Long sourceId = rs.getLong("source_id");
-            Long accepted = nullableLong(rs, "accepted_source_revision");
-            Long latest = latestSourceRevision(sourceKind, sourceId, rs.getLong("source_revision"));
-            Long projectionRevision = nullableLong(rs, "projection_revision");
-            String savedState = rs.getString("state");
-            String itemStatus = rs.getString("status");
-            String resolvedState = projectionState(accepted, latest, itemStatus, savedState);
-            List<Long> transactionIds = transactionIds(userId,
-                    sourceKind.equals("COMPENSATION") ? "SETTLEMENT" : sourceKind,
-                    sourceKind.equals("COMPENSATION") ? receiptIdForCompensation(sourceId) : sourceId);
-            List<PendingItem> pendingItems = pendingItems(userId,
-                    sourceKind.equals("COMPENSATION") ? "SETTLEMENT" : sourceKind,
-                    sourceKind.equals("COMPENSATION") ? receiptIdForCompensation(sourceId) : sourceId);
-            return new ProjectionItem(sourceKind, sourceId, rs.getLong("group_id"), accepted, latest,
-                    projectionRevision, resolvedState, transactionIds, pendingItems);
+        List<BacklogRow> rows = jdbc.query(resolved + "SELECT * FROM resolved" + filter
+                + " ORDER BY id DESC, source_kind, source_id LIMIT ? OFFSET ?", (rs, row) -> {
+            SourceKey source = new SourceKey(rs.getString("source_kind"), rs.getLong("source_id"));
+            SourceKey posting = "COMPENSATION".equals(source.kind())
+                    ? new SourceKey("SETTLEMENT", nullableLong(rs, "original_receipt_id")) : source;
+            String label = null;
+            if (includeSourceLabels && "EXPENSE".equals(source.kind()) && rs.getString("expense_description") != null)
+                label = ("BUSINESS".equals(rs.getString("expense_kind")) ? "Work expense: " : "Shared expense: ")
+                        + rs.getString("expense_description");
+            else if (includeSourceLabels && "SETTLEMENT".equals(source.kind()) && rs.getDate("receipt_date") != null)
+                label = ("BUSINESS_EXPENSES".equals(rs.getString("group_type"))
+                        ? "Confirmed reimbursement" : "Confirmed payment") + " - " + rs.getDate("receipt_date");
+            else if (includeSourceLabels && "COMPENSATION".equals(source.kind())
+                    && nullableLong(rs, "settlement_id") != null)
+                label = "Correction to confirmed payment #" + rs.getLong("settlement_id");
+            return new BacklogRow(source, rs.getLong("group_id"), nullableLong(rs, "accepted_source_revision"),
+                    nullableLong(rs, "latest_revision"), nullableLong(rs, "projection_revision"),
+                    rs.getString("display_state"), posting, includeSourceLabels ? rs.getString("group_name") : null, label);
         }, args.toArray());
+        Map<SourceKey, List<Long>> postingIds = transactionIds(userId, rows.stream().map(BacklogRow::postingSource).toList());
+        Map<SourceKey, List<PendingItem>> history = pendingItems(userId, rows.stream().map(BacklogRow::source).toList());
+        List<ProjectionItem> items = rows.stream().map(row -> new ProjectionItem(
+                row.source().kind(), row.source().id(), row.groupId(), row.accepted(), row.latest(),
+                row.projectionRevision(), row.state(), postingIds.getOrDefault(row.postingSource(), List.of()),
+                history.getOrDefault(row.source(), List.of()), row.groupName(), row.sourceLabel())).toList();
         return new ProjectionPage(items, page, size, total == null ? 0 : total,
                 total == null || total == 0 ? 0 : (int) Math.ceil((double) total / size));
+    }
+
+    @Transactional(readOnly = true)
+    public GroupProjectionDtos.SettlementSource settlementSource(Long userId, Long receiptId) {
+        requireUser(userId);
+        List<GroupProjectionDtos.SettlementSource> result = jdbc.query("""
+                SELECT r.group_id, r.settlement_id FROM group_settlement_receipts r
+                JOIN group_memberships m ON m.group_id=r.group_id AND m.user_id=?
+                  AND (m.id=r.debtor_membership_id OR m.id=r.creditor_membership_id)
+                JOIN personal_group_reconciliation_items i ON i.user_id=m.user_id AND i.group_id=r.group_id
+                  AND i.source_kind='SETTLEMENT' AND i.source_id=r.id
+                WHERE r.id=?
+                """, (rs, row) -> new GroupProjectionDtos.SettlementSource(rs.getLong("group_id"),
+                rs.getLong("settlement_id")), userId, receiptId);
+        if (result.isEmpty()) throw receiptNotFound();
+        return result.get(0);
     }
 
     public ProjectionPreview previewExpense(Long userId, Long expenseId, JsonNode json) {
@@ -233,6 +290,73 @@ public class GroupProjectionService {
             SettlementTarget target = resolveSettlement(userId, caller.group(), caller.membership(), receipt,
                     request, false);
             return settlementPreview(receipt, target);
+        });
+    }
+
+    public GroupProjectionDtos.DraftProjectionPreview previewNewExpense(Long userId,
+            com.moneymanager.group.dto.GroupExpenseDtos.ExpensePreview preview, JsonNode posting) {
+        requireUser(userId);
+        if (!enabled) throw new ApiException(HttpStatus.CONFLICT, ErrorCode.FEATURE_DISABLED,
+                "Personal projections are not enabled");
+        boolean business = GroupExpense.BUSINESS.equals(preview.expenseKind());
+        ProjectionRequest request = parseInlinePosting(posting, business, 0);
+        return access.read(() -> {
+            GroupAccess.Access caller = access.activeAccess(preview.groupId(), userId);
+            if (caller.group().getRevision() != preview.groupRevision())
+                throw projectionStale("The group changed. Review the expense again");
+            Long businessId = business ? preview.businessClaim().business().businessEntityId() : null;
+            Map<Long, BigDecimal> debts = new TreeMap<>();
+            if (business) debts.put(-businessId, preview.amount());
+            else preview.allocations().forEach(allocation -> {
+                if (!Objects.equals(allocation.membershipId(), caller.membership().getId())
+                        && allocation.amount().signum() > 0) debts.put(allocation.membershipId(), allocation.amount());
+            });
+            if (request.moneyAccountId() == null) throw bad("moneyAccountId", "Choose your own active money account");
+            BigDecimal ownExpense = business ? ZERO : preview.payerShare();
+            if (business && request.expenseCategoryId() != null)
+                throw bad("expenseCategoryId", "Business claims are not personal expenses");
+            resolveCategory(userId, ownExpense, request.expenseCategoryId(), false);
+            Map<String, Long> parties = resolveMappings(userId, preview.groupId(), debts, business, businessId,
+                    request.partyMappings(), false);
+            Map<Long, BigDecimal> movements = movementAmounts(userId, "PAYER_LINKED", request.moneyAccountId(),
+                    preview.amount(), debts, parties, businessId, false, false);
+            Account money = lockAccount(userId, request.moneyAccountId(), false);
+            validateSufficient(userId, Map.of(money.getId(), money), movements);
+            List<PrivateEffect> effects = movements.entrySet().stream().filter(e -> e.getValue().signum() != 0)
+                    .map(e -> new PrivateEffect(e.getKey(), e.getValue())).toList();
+            return new GroupProjectionDtos.DraftProjectionPreview(preview.groupRevision(), ownExpense,
+                    movements.getOrDefault(money.getId(), ZERO), effects,
+                    List.of("Only your private ledger is affected; posting checks the group and private accounts again"));
+        });
+    }
+
+    public ProjectionPreview previewCompensation(Long userId, Long compensationId, JsonNode json) {
+        requireUser(userId);
+        ProjectionRequest request = parseRequest(json, "compensation");
+        return access.read(() -> {
+            GroupSettlementCompensation comp = compensations.findById(compensationId)
+                    .orElseThrow(this::compensationNotFound);
+            GroupSettlementReceipt receipt = receipts.findById(comp.getOriginalReceiptId())
+                    .orElseThrow(this::receiptNotFound);
+            GroupAccess.Access caller = access.access(receipt.getGroupId(), userId);
+            assertSettlementParty(caller.membership(), receipt);
+            if (!com.moneymanager.group.entity.GroupSettlement.CONFIRMED.equals(comp.getState()))
+                throw projectionSourceRequired("Only a confirmed compensation can be reconciled");
+            requireSourceRevision(request, comp.getRevision());
+            Head head = findHead(userId, "SETTLEMENT", receipt.getId(), false);
+            if (head == null) throw projectionSourceRequired("Import the confirmed settlement before its compensation");
+            requireProjectionRevision(request, head);
+            requireUnacceptedCompensation(userId, receipt.getId(), compensationId);
+            if (!Objects.equals(request.expectedReceiptRevision(), compensationHeadRevision(receipt.getId())))
+                throw projectionStale("The confirmed compensation history changed; review it again");
+            SettlementTarget target = resolveCompensation(userId, caller.group(), caller.membership(), receipt,
+                    comp, request, false);
+            List<PrivateEffect> effects = target.movements().entrySet().stream()
+                    .filter(e -> !Objects.equals(e.getKey(), target.moneyAccountId()))
+                    .map(e -> new PrivateEffect(e.getKey(), e.getValue())).toList();
+            return new ProjectionPreview("COMPENSATION", compensationId, comp.getRevision(), "COMPENSATION", ZERO,
+                    target.movements().getOrDefault(target.moneyAccountId(), ZERO), effects,
+                    List.of("This records only your private side; the confirmed group correction is unchanged"));
         });
     }
 
@@ -341,9 +465,7 @@ public class GroupProjectionService {
             Head head = lockHead(userId, "SETTLEMENT", receipt.getId());
             if (head == null) throw projectionSourceRequired("Import the confirmed settlement before its compensation");
             requireProjectionRevision(request, head);
-            if (alreadyAccepted(userId, "SETTLEMENT", receipt.getId(), "COMPENSATION", compensationId))
-                throw new ApiException(HttpStatus.CONFLICT, ErrorCode.PROJECTION_ALREADY_APPLIED,
-                        "This compensation has already been reconciled");
+            requireUnacceptedCompensation(userId, receipt.getId(), compensationId);
             long compensationHead = compensationHeadRevision(receipt.getId());
             if (request.expectedReceiptRevision() != null && request.expectedReceiptRevision() != compensationHead)
                 throw projectionStale("The confirmed compensation history changed; review it again");
@@ -372,7 +494,8 @@ public class GroupProjectionService {
                     "Personal projections are not enabled; retry this group write without myPersonalPosting");
         ProjectionRequest request = privatePosting == null
                 ? defaultsForLinkedExpense(userId, expense.getId(), revision.getRevision(), head)
-                : parseInlinePosting(privatePosting, expense, revision);
+                : parseInlinePosting(privatePosting, GroupExpense.BUSINESS.equals(expense.getExpenseKind()),
+                        revision.getRevision());
         GroupMembership member = memberships.findByIdAndGroupId(expense.getAuthorMembershipId(), expense.getGroupId())
                 .orElseThrow(this::expenseNotFound);
         ExpenseTarget target = reversal
@@ -447,6 +570,7 @@ public class GroupProjectionService {
                     + "state='CURRENT', updated_at=? WHERE id=? AND user_id=?",
                     projectionRevision, sourceRevision, Timestamp.from(Instant.now()), headId, userId);
         Map<Long, Account> lockedAccounts = lockAndValidateAccounts(userId, movements, true);
+        validateMoneyType(lockedAccounts.get(moneyAccountId));
         validateSufficient(userId, lockedAccounts, movements);
         Instant now = Instant.now();
         FinancialTransaction transaction = null;
@@ -517,6 +641,7 @@ public class GroupProjectionService {
             ProjectionRequest request, User owner) {
         Map<Long, Account> lockedAccounts = lockAndValidateAccounts(userId, changes,
                 !GroupExpense.REVERSED.equals(revision.getStatus()));
+        validateMoneyType(lockedAccounts.get(target.moneyAccountId()));
         validateSufficient(userId, lockedAccounts, changes);
         Instant now = Instant.now();
         FinancialTransaction transaction = null;
@@ -730,6 +855,13 @@ public class GroupProjectionService {
             BigDecimal gross, Map<Long, BigDecimal> debts, Map<String, Long> partyAccounts, Long businessId,
             boolean lock, boolean reversal) {
         Map<Long, BigDecimal> movements = new TreeMap<>();
+        if (moneyAccountId != null) {
+            Account money = lockAccount(userId, moneyAccountId, false);
+            validateMoneyType(money);
+            if (!reversal && money.getStatus() != AccountStatus.ACTIVE)
+                throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED,
+                        "The selected money account is archived");
+        }
         if ("PAYER_LINKED".equals(mode) && moneyAccountId != null && gross.signum() > 0)
             movements.put(moneyAccountId, gross.negate());
         debts.forEach((party, amount) -> {
@@ -785,7 +917,7 @@ public class GroupProjectionService {
             if (account.getStatus() != AccountStatus.ACTIVE)
                 throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED,
                         "The selected PERSON account is archived; choose an active account");
-            if (existing == null) {
+            if (existing == null && lock) {
                 jdbc.update("""
                         INSERT INTO personal_group_party_mappings
                           (user_id, group_id, party_kind, membership_id, business_entity_id, person_account_id, created_at)
@@ -833,6 +965,11 @@ public class GroupProjectionService {
         return (lock ? accounts.findLockedByIdAndUserId(id, userId) : accounts.findByIdAndUserId(id, userId))
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, ErrorCode.ACCOUNT_NOT_FOUND,
                         "Private account not found"));
+    }
+
+    private void validateMoneyType(Account account) {
+        if (account != null && account.getAccountGroup() != AccountGroup.MONEY)
+            throw bad("moneyAccountId", "Choose your own MONEY account");
     }
 
     private void validateSufficient(Long userId, Map<Long, Account> locked, Map<Long, BigDecimal> movements) {
@@ -994,14 +1131,14 @@ public class GroupProjectionService {
                 snapshot.moneyAccountId(), List.of(), null);
     }
 
-    private ProjectionRequest parseInlinePosting(JsonNode json, GroupExpense expense, GroupExpenseRevision revision) {
+    private ProjectionRequest parseInlinePosting(JsonNode json, boolean business, long revision) {
         Map<String, JsonNode> fields = fields(json, Set.of("moneyAccountId", "expenseCategoryId", "partyMappings"));
         Long money = optionalId(fields.get("moneyAccountId"), "moneyAccountId");
         Long category = optionalId(fields.get("expenseCategoryId"), "expenseCategoryId");
         List<PartyMapping> mappings = parseMappings(fields.get("partyMappings"));
-        String mode = GroupExpense.BUSINESS.equals(expense.getExpenseKind())
+        String mode = business
                 ? money == null ? "BUSINESS_RECEIVABLE_ONLY" : "PAYER_LINKED" : "PAYER_LINKED";
-        return new ProjectionRequest(revision.getRevision(), null, mode, category, money, mappings, null);
+        return new ProjectionRequest(revision, null, mode, category, money, mappings, null);
     }
 
     private ProjectionRequest parseRequest(JsonNode json, String operation) {
@@ -1188,40 +1325,49 @@ public class GroupProjectionService {
         return mapper.writeValueAsString(value);
     }
 
-    private long latestSourceRevision(String kind, Long sourceId, long fallback) {
-        if ("EXPENSE".equals(kind))
-            return expenses.findById(sourceId).map(GroupExpense::getRevision).orElse(fallback);
-        return fallback;
+    private List<SourceKey> distinctSources(List<SourceKey> keys) {
+        return keys.stream().filter(key -> key.id() != null).distinct().toList();
     }
 
-    private Long receiptIdForCompensation(Long compensationId) {
-        return jdbc.query("SELECT original_receipt_id FROM group_settlement_compensations WHERE id=?",
-                rs -> rs.next() ? rs.getLong(1) : null, compensationId);
+    private String sourcePredicate(List<SourceKey> keys) {
+        return String.join(" OR ", keys.stream().map(key -> "(source_kind=? AND source_id=?)").toList());
     }
 
-    private List<Long> transactionIds(Long userId, String sourceKind, Long sourceId) {
-        if (sourceId == null) return List.of();
-        return jdbc.query("SELECT DISTINCT transaction_id FROM personal_group_projection_postings "
-                + "WHERE user_id=? AND source_kind=? AND source_id=? AND transaction_id IS NOT NULL ORDER BY transaction_id",
-                (rs, row) -> rs.getLong(1), userId, sourceKind, sourceId);
+    private Object[] sourceArguments(Long userId, List<SourceKey> keys) {
+        List<Object> arguments = new ArrayList<>();
+        arguments.add(userId);
+        keys.forEach(key -> { arguments.add(key.kind()); arguments.add(key.id()); });
+        return arguments.toArray();
     }
 
-    private List<PendingItem> pendingItems(Long userId, String sourceKind, Long sourceId) {
-        if (sourceId == null) return List.of();
-        return jdbc.query("SELECT item_kind, source_id, source_revision, status, private_error "
-                        + "FROM personal_group_reconciliation_items WHERE user_id=? AND source_kind=? AND source_id=? "
-                        + "ORDER BY source_revision, item_kind",
-                (rs, row) -> new PendingItem(rs.getString("item_kind"), rs.getLong("source_id"),
-                        rs.getLong("source_revision"), rs.getString("status"), rs.getString("private_error")),
-                userId, sourceKind, sourceId);
+    private Map<SourceKey, List<Long>> transactionIds(Long userId, List<SourceKey> sources) {
+        List<SourceKey> keys = distinctSources(sources);
+        Map<SourceKey, List<Long>> result = new HashMap<>();
+        if (keys.isEmpty()) return result;
+        jdbc.query("SELECT DISTINCT source_kind, source_id, transaction_id FROM personal_group_projection_postings "
+                        + "WHERE user_id=? AND (" + sourcePredicate(keys) + ") AND transaction_id IS NOT NULL "
+                        + "ORDER BY source_kind, source_id, transaction_id",
+                rs -> {
+                    result.computeIfAbsent(new SourceKey(rs.getString("source_kind"), rs.getLong("source_id")),
+                            ignored -> new ArrayList<>()).add(rs.getLong("transaction_id"));
+                }, sourceArguments(userId, keys));
+        return result;
     }
 
-    private String projectionState(Long accepted, Long latest, String itemStatus, String headState) {
-        if (headState == null) return "NOT_TRACKING";
-        if ("AWAITING_ACCOUNT".equals(itemStatus) || "AWAITING_ACCOUNT".equals(headState)) return "AWAITING_ACCOUNT";
-        if (latest != null && accepted != null && accepted < latest) return "REVIEW_REQUIRED";
-        if ("REVIEW_REQUIRED".equals(itemStatus)) return "REVIEW_REQUIRED";
-        return "CURRENT";
+    private Map<SourceKey, List<PendingItem>> pendingItems(Long userId, List<SourceKey> sources) {
+        List<SourceKey> keys = distinctSources(sources);
+        Map<SourceKey, List<PendingItem>> result = new HashMap<>();
+        if (keys.isEmpty()) return result;
+        jdbc.query("SELECT source_kind, item_kind, source_id, source_revision, status, private_error "
+                        + "FROM personal_group_reconciliation_items WHERE user_id=? AND (" + sourcePredicate(keys)
+                        + ") ORDER BY source_kind, source_id, source_revision, item_kind, id",
+                rs -> {
+                    result.computeIfAbsent(new SourceKey(rs.getString("source_kind"), rs.getLong("source_id")),
+                            ignored -> new ArrayList<>()).add(new PendingItem(rs.getString("item_kind"),
+                            rs.getLong("source_id"), rs.getLong("source_revision"), rs.getString("status"),
+                            rs.getString("private_error")));
+                }, sourceArguments(userId, keys));
+        return result;
     }
 
     private boolean alreadyAccepted(Long userId, String sourceKind, Long sourceId, String component, Long componentId) {
@@ -1230,6 +1376,18 @@ public class GroupProjectionService {
                 WHERE user_id=? AND source_kind=? AND source_id=? AND component_kind=? AND component_id=?
                 """, Integer.class, userId, sourceKind, sourceId, component, componentId);
         return count != null && count > 0;
+    }
+
+    private void requireUnacceptedCompensation(Long userId, Long receiptId, Long compensationId) {
+        Integer accepted = jdbc.queryForObject("""
+                SELECT COUNT(*) FROM personal_group_reconciliation_items
+                WHERE user_id=? AND source_kind='COMPENSATION' AND source_id=?
+                  AND item_kind='COMPENSATION' AND status='ACCEPTED'
+                """, Integer.class, userId, compensationId);
+        if ((accepted != null && accepted > 0)
+                || alreadyAccepted(userId, "SETTLEMENT", receiptId, "COMPENSATION", compensationId))
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.PROJECTION_ALREADY_APPLIED,
+                    "This compensation has already been reconciled");
     }
 
     private Long nullableLong(java.sql.ResultSet rs, String column) throws java.sql.SQLException {

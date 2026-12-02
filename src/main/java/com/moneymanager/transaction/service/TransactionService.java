@@ -11,6 +11,7 @@ import com.moneymanager.category.entity.CategoryType;
 import com.moneymanager.category.repository.CategoryRepository;
 import com.moneymanager.common.exception.ApiException;
 import com.moneymanager.common.exception.ErrorCode;
+import com.moneymanager.group.service.GroupProjectionTransactionReader;
 import com.moneymanager.personal.service.PersonalOperationReader;
 import com.moneymanager.personal.service.PersonalOperationReader.Classification;
 import com.moneymanager.repayment.dto.RepaymentRequest;
@@ -21,6 +22,7 @@ import com.moneymanager.repayment.service.OutstandingCalculator;
 import com.moneymanager.transaction.dto.TransactionRequest;
 import com.moneymanager.transaction.dto.TransactionResponses.TransactionPage;
 import com.moneymanager.transaction.dto.TransactionResponses.TransactionResponse;
+import com.moneymanager.transaction.dto.TransactionResponses.GroupSource;
 import com.moneymanager.transaction.entity.*;
 import com.moneymanager.transaction.repository.*;
 import com.moneymanager.user.entity.User;
@@ -67,14 +69,16 @@ public class TransactionService {
     private final LedgerBalanceService balances;
     private final ObjectMapper mapper;
     private final PersonalOperationReader personalOperations;
+    private final GroupProjectionTransactionReader groupProjections;
 
     public TransactionService(UserRepository users, AccountRepository accounts, CategoryRepository categories,
                               FinancialTransactionRepository transactions, AccountEntryRepository entries,
                               TransactionRevisionRepository revisions, FinancialWriteRequestRepository writeRequests,
                               TransactionDependencyRepository dependencies, TransactionCategoryHistoryRepository categoryHistory,
                               RepaymentRepository repayments, LedgerBalanceService balances, ObjectMapper mapper,
-                              PersonalOperationReader personalOperations) {
+                              PersonalOperationReader personalOperations, GroupProjectionTransactionReader groupProjections) {
         this.personalOperations = personalOperations;
+        this.groupProjections = groupProjections;
         this.users = users;
         this.accounts = accounts;
         this.categories = categories;
@@ -97,6 +101,7 @@ public class TransactionService {
         if (replay != null) {
             return replay;
         }
+        requireOrdinaryType(payload.type());
         Map<Long, BigDecimal> movements = movements(payload);
         Map<Long, Account> locked = lockAccounts(userId, movements.keySet());
         Category category = validateReferences(userId, payload, locked);
@@ -110,7 +115,7 @@ public class TransactionService {
         transaction.setCreatedAt(now);
         applyPayload(transaction, payload, locked, category, now);
         transactions.saveAndFlush(transaction);
-        appendEntries(user, transaction, locked, movements, EntryKind.POST, 0, now);
+        appendEntries(user, transaction, locked, movements, EntryKind.POST, 0, payload.transactionDate(), now);
         recordCategory(userId, transaction, category, now);
         TransactionResponse result = response(transaction);
         recordWrite(user, idempotencyKey, payload, result, now);
@@ -125,6 +130,7 @@ public class TransactionService {
         if (replay != null) {
             return replay;
         }
+        requireOrdinaryType(payload.type());
         FinancialTransaction transaction = findForUpdate(userId, transactionId);
         ensureCorrectable(userId, transaction);
         Map<Long, BigDecimal> previous = currentMovements(userId, transaction);
@@ -139,8 +145,9 @@ public class TransactionService {
         Instant now = Instant.now();
         saveRevision(user, transaction, now);
         int revision = transaction.getRevision() + 1;
-        appendEntries(user, transaction, locked, negate(previous), EntryKind.CORRECTION_REVERSAL, revision, now);
-        appendEntries(user, transaction, locked, updated, EntryKind.CORRECTION_POST, revision, now);
+        appendEntries(user, transaction, locked, negate(previous), EntryKind.CORRECTION_REVERSAL, revision,
+                transaction.getTransactionDate(), now);
+        appendEntries(user, transaction, locked, updated, EntryKind.CORRECTION_POST, revision, payload.transactionDate(), now);
         transaction.setRevision(revision);
         applyPayload(transaction, payload, locked, category, now);
         recordCategory(userId, transaction, category, now);
@@ -167,7 +174,8 @@ public class TransactionService {
         Instant now = Instant.now();
         saveRevision(user, transaction, now);
         int revision = transaction.getRevision() + 1;
-        appendEntries(user, transaction, locked, compensating, EntryKind.REVERSAL, revision, now);
+        appendEntries(user, transaction, locked, compensating, EntryKind.REVERSAL, revision,
+                transaction.getTransactionDate(), now);
         transaction.setRevision(revision);
         transaction.setStatus(TransactionStatus.REVERSED);
         transaction.setUpdatedAt(now);
@@ -227,7 +235,7 @@ public class TransactionService {
         transaction.setCreatedAt(now);
         applyPayload(transaction, posting, locked, null, now);
         transactions.saveAndFlush(transaction);
-        appendEntries(user, transaction, locked, amounts, EntryKind.POST, 0, now);
+        appendEntries(user, transaction, locked, amounts, EntryKind.POST, 0, payload.transactionDate(), now);
         Repayment repayment = new Repayment();
         repayment.setUser(user);
         repayment.setOriginalTransaction(original);
@@ -251,17 +259,24 @@ public class TransactionService {
                 .orElseThrow(this::notFound)))).getFirst();
     }
 
-    /** Adds the owner-only classified components to ON_BEHALF/DEBT_PAYMENT rows; other rows are returned unchanged. */
+    /** Adds only the owner's personal-operation classification and group-projection provenance. */
     private List<TransactionResponse> enrich(Long userId, List<TransactionResponse> rows) {
         List<Long> operationIds = rows.stream().filter(row -> row.type() == TransactionType.ON_BEHALF)
                 .map(TransactionResponse::id).toList();
         List<Long> paymentIds = rows.stream().filter(row -> row.type() == TransactionType.DEBT_PAYMENT)
                 .map(TransactionResponse::id).toList();
-        if (operationIds.isEmpty() && paymentIds.isEmpty()) return rows;
-        Map<Long, Classification> views = personalOperations.classify(userId, operationIds, paymentIds);
+        List<Long> groupIds = rows.stream().filter(row -> row.type() == TransactionType.GROUP_EXPENSE
+                || row.type() == TransactionType.GROUP_SETTLEMENT).map(TransactionResponse::id).toList();
+        if (operationIds.isEmpty() && paymentIds.isEmpty() && groupIds.isEmpty()) return rows;
+        Map<Long, Classification> views = operationIds.isEmpty() && paymentIds.isEmpty()
+                ? Map.of() : personalOperations.classify(userId, operationIds, paymentIds);
+        Map<Long, GroupSource> sources = groupProjections.sources(userId, groupIds);
         return rows.stream().map(row -> {
             Classification view = views.get(row.id());
-            return view == null ? row : row.withOperation(view.operationId(), view.ownExpenseAmount(), view.components());
+            TransactionResponse result = view == null ? row
+                    : row.withOperation(view.operationId(), view.ownExpenseAmount(), view.components());
+            GroupSource source = sources.get(row.id());
+            return source == null ? result : result.withGroupSource(source);
         }).toList();
     }
 
@@ -330,6 +345,8 @@ public class TransactionService {
                     "Payments on behalf must use the personal expense operation API");
             case DEBT_PAYMENT -> throw error(HttpStatus.BAD_REQUEST, ErrorCode.INVALID_TRANSACTION_TYPE,
                     "Personal debt payments must use the personal debt API");
+            // These payloads must remain canonicalizable for replay of previously committed requests.
+            case GROUP_EXPENSE, GROUP_SETTLEMENT -> { }
         }
         if (type == TransactionType.LEND || type == TransactionType.BORROW) {
             if (person == null) throw error(HttpStatus.BAD_REQUEST, ErrorCode.PERSON_ACCOUNT_REQUIRED, "Person account is required");
@@ -446,7 +463,8 @@ public class TransactionService {
     }
 
     private void appendEntries(User user, FinancialTransaction transaction, Map<Long, Account> locked,
-                               Map<Long, BigDecimal> movements, EntryKind kind, int revision, Instant now) {
+                               Map<Long, BigDecimal> movements, EntryKind kind, int revision,
+                               LocalDate effectiveDate, Instant now) {
         for (Map.Entry<Long, BigDecimal> movement : movements.entrySet()) {
             AccountEntry entry = new AccountEntry();
             entry.setUser(user);
@@ -455,6 +473,7 @@ public class TransactionService {
             entry.setSignedAmount(movement.getValue());
             entry.setRevision(revision);
             entry.setEntryKind(kind);
+            entry.setEffectiveDate(effectiveDate);
             entry.setCreatedAt(now);
             entries.saveAndFlush(entry);
         }
@@ -480,6 +499,7 @@ public class TransactionService {
             throw error(HttpStatus.CONFLICT, ErrorCode.TRANSACTION_ALREADY_REVERSED, "Transaction is already reversed");
         if (transaction.getType() == TransactionType.REPAYMENT_RECEIVED || transaction.getType() == TransactionType.REPAYMENT_MADE
             || transaction.getType() == TransactionType.ON_BEHALF || transaction.getType() == TransactionType.DEBT_PAYMENT
+            || transaction.getType() == TransactionType.GROUP_EXPENSE || transaction.getType() == TransactionType.GROUP_SETTLEMENT
             || dependencies.exists(userId, transaction.getId()))
             throw error(HttpStatus.CONFLICT, ErrorCode.TRANSACTION_HAS_DEPENDENCIES, "Transaction has financial dependencies");
     }
@@ -539,6 +559,14 @@ public class TransactionService {
             return TransactionType.valueOf(value);
         } catch (IllegalArgumentException | NullPointerException exception) {
             throw error(HttpStatus.BAD_REQUEST, ErrorCode.INVALID_TRANSACTION_TYPE, "Invalid transaction type");
+        }
+    }
+
+    private void requireOrdinaryType(TransactionType type) {
+        switch (type) {
+            case EXPENSE, INCOME, LEND, BORROW, TRANSFER -> { }
+            default -> throw error(HttpStatus.BAD_REQUEST, ErrorCode.INVALID_TRANSACTION_TYPE,
+                    "This transaction type must use its dedicated financial workflow");
         }
     }
 

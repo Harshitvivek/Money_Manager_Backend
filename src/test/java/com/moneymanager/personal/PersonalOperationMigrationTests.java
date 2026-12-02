@@ -41,7 +41,7 @@ class PersonalOperationMigrationTests {
             Flyway.configure().dataSource(source).load().migrate();
             try (Statement statement = connection.createStatement()) {
                 try (ResultSet result = statement.executeQuery("SELECT type, amount, (SELECT COUNT(*) FROM account_entries "
-                        + "WHERE transaction_id = 1 AND effective_date IS NULL) AS entries, "
+                        + "WHERE transaction_id = 1 AND effective_date = DATE '2026-01-01') AS entries, "
                         + "(SELECT SUM(signed_amount) FROM account_entries WHERE account_id = 1) AS bank FROM financial_transactions WHERE id = 1")) {
                     assertThat(result.next()).isTrue();
                     assertThat(result.getString("type")).isEqualTo("LEND");

@@ -159,7 +159,7 @@ public class GroupSettlementService implements PendingSettlementProposalInvalida
 
     /** Proposes a settlement of the caller's own pair/claim. Returns {@code 201} with a {@code GroupWriteAck}. */
     public StoredResponse propose(Long userId, Long groupId, String key, JsonNode json) {
-        requireEnabled();
+        if (!enabled() && !idempotency.hasRecord(userId, key)) requireEnabled();
         FinancialIdempotencyStore.validateKey(key);
         ProposalDraft draft = parseProposal(json);
         String fingerprint = idempotency.fingerprint(new ProposalPayload("group.settlement.propose.v1", groupId,
@@ -170,6 +170,7 @@ public class GroupSettlementService implements PendingSettlementProposalInvalida
             User actor = access.lockUsers(userId, List.of());
             var replay = idempotency.replay(userId, key, PROPOSE_OPERATION, fingerprint);
             if (replay.isPresent()) return replay.get();
+            requireEnabled();
             GroupMembership mineRead = memberships.findByGroupIdAndUserId(groupId, userId)
                     .orElseThrow(GroupAccess::groupNotFound);
             GroupPosition positionRead = positions.findByIdAndGroupId(draft.positionId(), groupId)
@@ -228,7 +229,7 @@ public class GroupSettlementService implements PendingSettlementProposalInvalida
 
     private StoredResponse transitionSettlement(Long userId, Long groupId, Long settlementId, String key,
                                                 JsonNode json, Action action) {
-        requireEnabled();
+        if (!enabled() && !idempotency.hasRecord(userId, key)) requireEnabled();
         FinancialIdempotencyStore.validateKey(key);
         StrictBody body = StrictBody.of(json, "expectedRevision", "expectedPositionRevision");
         Long expectedRevision = body.revision("expectedRevision");
@@ -246,6 +247,7 @@ public class GroupSettlementService implements PendingSettlementProposalInvalida
             User actor = access.lockUsers(userId, List.of());
             var replay = idempotency.replay(userId, key, operation, fingerprint);
             if (replay.isPresent()) return replay.get();
+            requireEnabled();
             GroupMembership mineRead = memberships.findByGroupIdAndUserId(groupId, userId)
                     .orElseThrow(GroupAccess::groupNotFound);
             GroupSettlement read = settlements.findByIdAndGroupId(settlementId, groupId)
@@ -345,7 +347,7 @@ public class GroupSettlementService implements PendingSettlementProposalInvalida
     /** Proposes undoing part of a confirmed receipt. Returns {@code 201} with a {@code GroupWriteAck}. */
     public StoredResponse proposeCompensation(Long userId, Long groupId, Long settlementId, String key,
                                               JsonNode json) {
-        requireEnabled();
+        if (!enabled() && !idempotency.hasRecord(userId, key)) requireEnabled();
         FinancialIdempotencyStore.validateKey(key);
         StrictBody body = StrictBody.of(json, "expectedReceiptRevision", "amount", "transactionDate", "reason");
         Long expectedReceiptRevision = body.revision("expectedReceiptRevision");
@@ -360,6 +362,7 @@ public class GroupSettlementService implements PendingSettlementProposalInvalida
             User actor = access.lockUsers(userId, List.of());
             var replay = idempotency.replay(userId, key, COMPENSATION_PROPOSE_OPERATION, fingerprint);
             if (replay.isPresent()) return replay.get();
+            requireEnabled();
             GroupMembership mineRead = memberships.findByGroupIdAndUserId(groupId, userId)
                     .orElseThrow(GroupAccess::groupNotFound);
             GroupSettlement settlement = settlements.findByIdAndGroupId(settlementId, groupId)
@@ -429,7 +432,7 @@ public class GroupSettlementService implements PendingSettlementProposalInvalida
 
     private StoredResponse transitionCompensation(Long userId, Long groupId, Long compensationId, String key,
                                                   JsonNode json, Action action) {
-        requireEnabled();
+        if (!enabled() && !idempotency.hasRecord(userId, key)) requireEnabled();
         FinancialIdempotencyStore.validateKey(key);
         StrictBody body = StrictBody.of(json, "expectedRevision", "expectedReceiptRevision");
         Long expectedRevision = body.revision("expectedRevision");
@@ -447,6 +450,7 @@ public class GroupSettlementService implements PendingSettlementProposalInvalida
             User actor = access.lockUsers(userId, List.of());
             var replay = idempotency.replay(userId, key, operation, fingerprint);
             if (replay.isPresent()) return replay.get();
+            requireEnabled();
             GroupMembership mineRead = memberships.findByGroupIdAndUserId(groupId, userId)
                     .orElseThrow(GroupAccess::groupNotFound);
             GroupSettlementCompensation read = compensations.findByIdAndGroupId(compensationId, groupId)

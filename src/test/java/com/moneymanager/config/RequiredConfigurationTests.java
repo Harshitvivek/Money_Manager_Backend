@@ -151,7 +151,7 @@ class RequiredConfigurationTests {
 
     @Test
     void blankOrNonpositiveDurationsAreRejected() {
-        assertThatThrownBy(() -> new JwtService(signingKey, null))
+        assertThatThrownBy(() -> new JwtService(signingKey, null, null))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("JWT_ACCESS_TOKEN_EXPIRY");
         assertThatThrownBy(() -> new TokenService(null, null, null, null, Duration.ZERO, false))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("JWT_REFRESH_TOKEN_EXPIRY");

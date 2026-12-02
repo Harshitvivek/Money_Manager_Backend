@@ -77,8 +77,9 @@ public class GroupController {
     @GetMapping("/{groupId}/members")
     public ApiResponse<PageResponse<MembershipResponse>> members(@AuthenticationPrincipal Long userId,
             @PathVariable Long groupId, @RequestParam(required = false) String status,
+            @RequestParam(required = false) String search,
             @RequestParam(required = false) Integer page, @RequestParam(required = false) Integer size) {
-        return ApiResponse.success(groups.members(user(userId), groupId, status, page(page, size)));
+        return ApiResponse.success(groups.members(user(userId), groupId, status, search, page(page, size)));
     }
 
     @PostMapping("/{groupId}/members/{membershipId}/role")
@@ -115,8 +116,9 @@ public class GroupController {
     @GetMapping("/{groupId}/categories")
     public ApiResponse<PageResponse<CategoryResponse>> categories(@AuthenticationPrincipal Long userId,
             @PathVariable Long groupId, @RequestParam(required = false) String status,
+            @RequestParam(required = false) String search,
             @RequestParam(required = false) Integer page, @RequestParam(required = false) Integer size) {
-        return ApiResponse.success(groups.categories(user(userId), groupId, status, page(page, size)));
+        return ApiResponse.success(groups.categories(user(userId), groupId, status, search, page(page, size)));
     }
 
     @PostMapping("/{groupId}/categories")

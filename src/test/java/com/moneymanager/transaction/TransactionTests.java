@@ -3,6 +3,8 @@ package com.moneymanager.transaction;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -14,11 +16,17 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.moneymanager.security.JwtService;
 import com.moneymanager.transaction.entity.EntryKind;
+import com.moneymanager.transaction.entity.AccountEntry;
+import com.moneymanager.transaction.entity.TransactionType;
 import com.moneymanager.transaction.repository.AccountEntryRepository;
 import com.moneymanager.user.entity.User;
 import com.moneymanager.user.repository.UserRepository;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,6 +35,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -140,6 +149,162 @@ class TransactionTests {
                 .andExpect(status().isConflict()).andExpect(jsonPath("$.errorCode").value("ACCOUNT_ARCHIVED"));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM account_entries", Integer.class)).isZero();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM financial_transactions", Integer.class)).isZero();
+    }
+
+    @Test
+    void ordinaryWritesRejectServerManagedTypesWithoutChangingTheLedger() throws Exception {
+        long bank = account(bearer, "Bank", "MONEY", "BANK", "100");
+        long expense = category(bearer, "Food", "EXPENSE");
+        long id = responseId(create("ordinary", request("EXPENSE", "20", bank, null, null, expense))
+                .andExpect(status().isCreated()).andReturn());
+        int entriesBefore = jdbc.queryForObject("SELECT COUNT(*) FROM account_entries", Integer.class);
+        for (String type : List.of("REPAYMENT_RECEIVED", "REPAYMENT_MADE", "ON_BEHALF", "DEBT_PAYMENT",
+                "GROUP_EXPENSE", "GROUP_SETTLEMENT")) {
+            Map<String, Object> invalid = request(type, "10", null, null, null, null);
+            create("create-" + type, invalid).andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.errorCode").value("INVALID_TRANSACTION_TYPE"));
+            update(id, "update-" + type, invalid).andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.errorCode").value("INVALID_TRANSACTION_TYPE"));
+        }
+        assertBalance(bank, "80.00");
+        assertThat(jdbc.queryForObject("SELECT revision FROM financial_transactions WHERE id=?", Integer.class, id)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM financial_transactions", Integer.class)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM account_entries", Integer.class)).isEqualTo(entriesBefore);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM transaction_revisions", Integer.class)).isZero();
+    }
+
+    @Test
+    void previouslyCommittedGenericGroupWriteStillReplaysWithoutWritingAgain() throws Exception {
+        long bank = account(bearer, "Bank", "MONEY", "BANK", "100");
+        long category = category(bearer, "Food", "EXPENSE");
+        create("original", request("EXPENSE", "20", bank, null, null, category))
+                .andExpect(status().isCreated());
+        String oldResponse = jdbc.queryForObject("SELECT response_body FROM financial_write_requests WHERE user_id=?",
+                String.class, firstUser.getId()).replace("\"type\":\"EXPENSE\"", "\"type\":\"GROUP_EXPENSE\"");
+        LegacyPayload payload = new LegacyPayload("CREATE", null, TransactionType.GROUP_EXPENSE,
+                new BigDecimal("10.00"), LocalDate.of(2026, 1, 1), null, null, null, null, null, null, null);
+        jdbc.update("INSERT INTO financial_write_requests (user_id, key_hash, payload_hash, response_body, "
+                        + "format_version, created_at) VALUES (?, ?, ?, ?, 0, CURRENT_TIMESTAMP)",
+                firstUser.getId(), sha256("legacy-group"), sha256(mapper.writeValueAsString(payload)), oldResponse);
+        int entriesBefore = jdbc.queryForObject("SELECT COUNT(*) FROM account_entries", Integer.class);
+        create("legacy-group", request("GROUP_EXPENSE", "10.00", null, null, null, null))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.data.type").value("GROUP_EXPENSE"));
+        create("legacy-group", request("GROUP_EXPENSE", "11.00", null, null, null, null))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.errorCode").value("IDEMPOTENCY_PAYLOAD_MISMATCH"));
+        assertBalance(bank, "80.00");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM account_entries", Integer.class)).isEqualTo(entriesBefore);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM financial_transactions", Integer.class)).isEqualTo(1);
+    }
+
+    @Test
+    void recoveryFencesUnappliedWritesAndKeepsRecordedKeysOwnerScoped() throws Exception {
+        long bank = account(bearer, "Recovery bank", "MONEY", "BANK", "100");
+        long category = category(bearer, "Recovery food", "EXPENSE");
+        Map<String, Object> body = request("EXPENSE", "10", bank, null, null, category);
+        create("committed", body).andExpect(status().isCreated());
+        resolve(bearer, "committed").andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.outcome").value("RECORDED"));
+        create("committed", body).andExpect(status().isCreated());
+        create("committed", request("EXPENSE", "11", bank, null, null, category))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.errorCode").value("IDEMPOTENCY_PAYLOAD_MISMATCH"));
+        resolve(otherBearer, "committed").andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.outcome").value("NOT_APPLIED"));
+        resolve(bearer, "unapplied").andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.outcome").value("NOT_APPLIED"));
+        resolve(bearer, "unapplied").andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.outcome").value("NOT_APPLIED"));
+        create("unapplied", body).andExpect(status().isConflict());
+        create("new-key", body).andExpect(status().isCreated());
+        assertBalance(bank, "80.00");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM financial_transactions", Integer.class)).isEqualTo(2);
+        mvc.perform(post("/api/v1/financial-write-recovery/resolve")
+                .header("Idempotency-Key", "unapplied")).andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void concurrentRecoveryAndWriteCannotBothSucceedAsNotApplied() throws Exception {
+        long bank = account(bearer, "Race bank", "MONEY", "BANK", "100");
+        long category = category(bearer, "Race food", "EXPENSE");
+        Map<String, Object> body = request("EXPENSE", "10", bank, null, null, category);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            Future<MvcResult> write = executor.submit(() -> {
+                start.await();
+                return create("recovery-race", body).andReturn();
+            });
+            Future<MvcResult> recovery = executor.submit(() -> {
+                start.await();
+                return resolve(bearer, "recovery-race").andReturn();
+            });
+            start.countDown();
+            MvcResult writeResult = write.get(30, TimeUnit.SECONDS);
+            MvcResult recoveryResult = recovery.get(30, TimeUnit.SECONDS);
+            assertThat(recoveryResult.getResponse().getStatus()).isEqualTo(200);
+            String outcome = mapper.readTree(recoveryResult.getResponse().getContentAsString())
+                    .path("data").path("outcome").stringValue();
+            if (outcome.equals("NOT_APPLIED")) {
+                assertThat(writeResult.getResponse().getStatus()).isEqualTo(409);
+                assertBalance(bank, "100.00");
+            } else {
+                assertThat(outcome).isEqualTo("RECORDED");
+                assertThat(writeResult.getResponse().getStatus()).isEqualTo(201);
+                assertBalance(bank, "90.00");
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void recoveryWaitsForAnInFlightWriteBeforeReportingItsOutcome() throws Exception {
+        long bank = account(bearer, "In-flight bank", "MONEY", "BANK", "100");
+        long category = category(bearer, "In-flight food", "EXPENSE");
+        CountDownLatch posting = new CountDownLatch(1);
+        CountDownLatch finish = new CountDownLatch(1);
+        CountDownLatch checking = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            AccountEntry result = entries.save(invocation.getArgument(0, AccountEntry.class));
+            entries.flush();
+            posting.countDown();
+            if (!finish.await(20, TimeUnit.SECONDS)) throw new IllegalStateException("Test write timed out");
+            return result;
+        }).when(entries).saveAndFlush(any(AccountEntry.class));
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<MvcResult> write = executor.submit(() ->
+                    create("in-flight", request("EXPENSE", "10", bank, null, null, category)).andReturn());
+            assertThat(posting.await(20, TimeUnit.SECONDS)).isTrue();
+            Future<MvcResult> recovery = executor.submit(() -> {
+                checking.countDown();
+                return resolve(bearer, "in-flight").andReturn();
+            });
+            assertThat(checking.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> recovery.get(300, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+            finish.countDown();
+            assertThat(write.get(20, TimeUnit.SECONDS).getResponse().getStatus()).isEqualTo(201);
+            MvcResult result = recovery.get(20, TimeUnit.SECONDS);
+            assertThat(result.getResponse().getStatus()).isEqualTo(200);
+            assertThat(mapper.readTree(result.getResponse().getContentAsString())
+                    .path("data").path("outcome").stringValue()).isEqualTo("RECORDED");
+            assertBalance(bank, "90.00");
+        } finally {
+            finish.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    private ResultActions resolve(String authorization, String key) throws Exception {
+        return mvc.perform(post("/api/v1/financial-write-recovery/resolve")
+                .header("Authorization", authorization).header("Idempotency-Key", key));
+    }
+
+    private record LegacyPayload(String operation, Long transactionId, TransactionType type, BigDecimal amount,
+                                 LocalDate transactionDate, Long source, Long destination, Long person, Long category,
+                                 LocalDate dueDate, String description, String notes) {}
+
+    private static String sha256(String value) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
     }
 
     @Test

@@ -1,6 +1,11 @@
 package com.moneymanager.group;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -8,6 +13,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.moneymanager.security.JwtService;
+import com.moneymanager.group.repository.GroupFinancialEventRepository;
+import com.moneymanager.group.repository.GroupPositionRepository;
 import com.moneymanager.user.GroupIdentityTestSupport;
 import com.moneymanager.user.entity.User;
 import com.moneymanager.user.repository.UserRepository;
@@ -33,6 +40,7 @@ import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
@@ -56,6 +64,8 @@ class GroupExpenseTests {
     @Autowired private UserRepository users;
     @Autowired private PasswordEncoder passwords;
     @Autowired private JwtService jwt;
+    @MockitoSpyBean private GroupPositionRepository positionRepository;
+    @MockitoSpyBean private GroupFinancialEventRepository eventRepository;
     private int phone = 0;
     private Actor alice;
     private Actor bob;
@@ -151,6 +161,31 @@ class GroupExpenseTests {
         BigDecimal sum = BigDecimal.ZERO;
         for (JsonNode row : rows) sum = sum.add(row.path("netOutstanding").decimalValue());
         assertThat(sum).isEqualByComparingTo("0");
+
+        reset(positionRepository, eventRepository);
+        for (int page = 0; page < 3; page++) {
+            JsonNode positionPage = data(mvc.perform(get(GROUPS + "/" + groupId + "/positions")
+                    .header("Authorization", carol.bearer()).param("size", "1").param("page", String.valueOf(page))
+                    .param("outstandingOnly", "true")).andExpect(status().isOk()));
+            assertThat(positionPage.path("totalElements").longValue()).isEqualTo(2);
+            assertThat(positionPage.path("items").size()).isEqualTo(page < 2 ? 1 : 0);
+            if (page < 2) assertThat(positionPage.path("items").get(0).path("positionId").longValue())
+                    .isEqualTo(positions.path("items").get(page).path("positionId").longValue());
+            JsonNode memberPage = data(mvc.perform(get(GROUPS + "/" + groupId + "/balances")
+                    .header("Authorization", carol.bearer()).param("size", "1").param("page", String.valueOf(page)))
+                    .andExpect(status().isOk()));
+            assertThat(memberPage.path("members").path("totalElements").longValue()).isEqualTo(3);
+            assertThat(memberPage.path("members").path("items").get(0).path("membershipId").longValue())
+                    .isEqualTo(rows.get(page).path("membershipId").longValue());
+            assertThat(memberPage.path("members").path("items").get(0).path("netOutstanding").decimalValue())
+                    .isEqualByComparingTo(rows.get(page).path("netOutstanding").decimalValue());
+        }
+        mvc.perform(get(GROUPS + "/" + groupId + "/balances").header("Authorization", carol.bearer())
+                .param("size", "1").param("page", "3")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.members.items.length()").value(0))
+                .andExpect(jsonPath("$.data.members.totalElements").value(3));
+        verify(positionRepository, never()).findForGroup(anyLong(), any());
+        verify(eventRepository, never()).sumsByPositionAndDebtor(anyLong());
 
         // Posting never changes the group revision or anyone's private ledger.
         assertThat(groupRevision(groupId)).isEqualTo(revision);

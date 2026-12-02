@@ -14,6 +14,7 @@ import java.time.Instant;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
@@ -41,6 +42,7 @@ public class TokenService {
 
     public record IssuedTokens(LoginResponse response, String refreshToken) {}
 
+    @Transactional(propagation = Propagation.MANDATORY)
     public IssuedTokens issue(User user) {
         Instant now = Instant.now();
         String raw = secrets.generateRefreshToken();

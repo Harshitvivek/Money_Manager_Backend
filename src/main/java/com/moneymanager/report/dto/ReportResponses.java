@@ -3,6 +3,7 @@ package com.moneymanager.report.dto;
 import com.moneymanager.account.entity.AccountGroup;
 import com.moneymanager.repayment.dto.RepaymentResponses.OutstandingResponse;
 import com.moneymanager.transaction.entity.TransactionType;
+import com.moneymanager.transaction.entity.EntryKind;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -25,7 +26,8 @@ public final class ReportResponses {
     public record AccountStatementItem(Long entryId, Long transactionId, TransactionType transactionType,
                                        LocalDate transactionDate, Instant createdAt, String description,
                                        BigDecimal signedMovement, BigDecimal debit, BigDecimal credit,
-                                       String personMovement, BigDecimal runningBalance) {}
+                                       String personMovement, BigDecimal runningBalance, EntryKind entryKind,
+                                       int revision) {}
 
     public record AccountStatementPage(List<AccountStatementItem> items, int page, int size,
                                        long totalElements, int totalPages) {}

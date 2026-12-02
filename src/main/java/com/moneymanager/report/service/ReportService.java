@@ -5,6 +5,7 @@ import com.moneymanager.account.entity.AccountGroup;
 import com.moneymanager.account.repository.AccountRepository;
 import com.moneymanager.common.exception.ApiException;
 import com.moneymanager.common.exception.ErrorCode;
+import com.moneymanager.group.repository.PersonalGroupProjectionExpenseRepository;
 import com.moneymanager.personal.repository.PersonalReportingComponentRepository;
 import com.moneymanager.personal.service.PersonalDebtService;
 import com.moneymanager.personal.service.PersonalDebtService.DirectTotals;
@@ -39,12 +40,15 @@ public class ReportService {
     private final RepaymentService repayments;
     private final PersonalReportingComponentRepository personalComponents;
     private final PersonalDebtService personalDebts;
+    private final PersonalGroupProjectionExpenseRepository groupExpenses;
 
     public ReportService(FinancialTransactionRepository transactions, AccountEntryRepository entries,
                          AccountRepository accounts, RepaymentService repayments,
-                         PersonalReportingComponentRepository personalComponents, PersonalDebtService personalDebts) {
+                         PersonalReportingComponentRepository personalComponents, PersonalDebtService personalDebts,
+                         PersonalGroupProjectionExpenseRepository groupExpenses) {
         this.personalComponents = personalComponents;
         this.personalDebts = personalDebts;
+        this.groupExpenses = groupExpenses;
         this.transactions = transactions;
         this.entries = entries;
         this.accounts = accounts;
@@ -74,6 +78,11 @@ public class ReportService {
             expenses = expenses.add((BigDecimal) componentRows.getFirst()[0]);
             expenseCount += ((Number) componentRows.getFirst()[1]).longValue();
         }
+        List<Object[]> groupRows = groupExpenses.currentExpenseTotals(userId, from, to);
+        if (!groupRows.isEmpty()) {
+            expenses = expenses.add((BigDecimal) groupRows.getFirst()[0]);
+            expenseCount += ((Number) groupRows.getFirst()[1]).longValue();
+        }
         return new MonthlySummaryReport(year, month, income, expenses, income.subtract(expenses), incomeCount + expenseCount);
     }
 
@@ -91,7 +100,10 @@ public class ReportService {
         }
         List<CategorySummaryItem> items = new ArrayList<>();
         List<Object[]> rows = transactions.categoryTotals(userId, type, from, to);
-        if (type == TransactionType.EXPENSE) rows = mergeComponentCategories(rows, personalComponents.currentCategoryTotals(userId, from, to));
+        if (type == TransactionType.EXPENSE) {
+            rows = mergeComponentCategories(rows, personalComponents.currentCategoryTotals(userId, from, to));
+            rows = mergeComponentCategories(rows, groupExpenses.currentCategoryTotals(userId, from, to));
+        }
         BigDecimal total = BigDecimal.ZERO;
         for (Object[] row : rows) {
             BigDecimal amount = (BigDecimal) row[2];
@@ -141,7 +153,7 @@ public class ReportService {
             items.add(new AccountStatementItem(entry.getId(), entry.getTransaction().getId(),
                     entry.getTransaction().getType(), effectiveDate(entry),
                     entry.getCreatedAt(), entry.getTransaction().getDescription(), movement, debit, credit,
-                    personMovement, running));
+                    personMovement, running, entry.getEntryKind(), entry.getRevision()));
         }
         AccountStatementPage transactions = new AccountStatementPage(items, statement.getNumber(), statement.getSize(),
                 statement.getTotalElements(), statement.getTotalPages());

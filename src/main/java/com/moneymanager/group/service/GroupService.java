@@ -302,14 +302,17 @@ public class GroupService {
 
     // ---------------------------------------------------------------- members
 
-    public PageResponse<MembershipResponse> members(Long userId, Long groupId, String status, Pageable pageable) {
+    public PageResponse<MembershipResponse> members(Long userId, Long groupId, String status, String search, Pageable pageable) {
         if (status != null && !Set.of(GroupMembership.ACTIVE, GroupMembership.LEFT, GroupMembership.REMOVED).contains(status))
             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_ERROR, "Request validation failed",
                     Map.of("status", "Status must be ACTIVE, LEFT or REMOVED"));
+        String term = optionSearch(search);
         return access.read(() -> {
             access.activeAccess(groupId, userId);
             Pageable sorted = byId(pageable, Sort.Direction.ASC);
-            Page<GroupMembership> page = status == null ? memberships.findByGroupId(groupId, sorted)
+            Page<GroupMembership> page = term != null ? memberships.search(groupId, status,
+                    term.replace("!", "!!").replace("%", "!%").replace("_", "!_"), sorted)
+                    : status == null ? memberships.findByGroupId(groupId, sorted)
                     : memberships.findByGroupIdAndStatus(groupId, status, sorted);
             GroupViews.People people = views.people(page.getContent().stream().map(GroupMembership::getUserId).toList());
             return PageResponse.of(page, m -> views.membership(m, people));
@@ -487,18 +490,30 @@ public class GroupService {
 
     // ---------------------------------------------------------------- categories
 
-    public PageResponse<CategoryResponse> categories(Long userId, Long groupId, String status, Pageable pageable) {
+    public PageResponse<CategoryResponse> categories(Long userId, Long groupId, String status, String search, Pageable pageable) {
         if (status != null && !Set.of(GroupCategory.ACTIVE, GroupCategory.INACTIVE).contains(status))
             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_ERROR, "Request validation failed",
                     Map.of("status", "Status must be ACTIVE or INACTIVE"));
+        String term = optionSearch(search);
         return access.read(() -> {
             access.activeAccess(groupId, userId);
             Pageable sorted = PageRequest.of(pageable.getPageNumber(), pageable.getPageSize(),
                     Sort.by(Sort.Order.asc("name"), Sort.Order.asc("id")));
-            Page<GroupCategory> page = status == null ? categories.findByGroupId(groupId, sorted)
+            Page<GroupCategory> page = term != null
+                    ? status == null ? categories.findByGroupIdAndNameContainingIgnoreCase(groupId, term, sorted)
+                    : categories.findByGroupIdAndStatusAndNameContainingIgnoreCase(groupId, status, term, sorted)
+                    : status == null ? categories.findByGroupId(groupId, sorted)
                     : categories.findByGroupIdAndStatus(groupId, status, sorted);
             return PageResponse.of(page, views::category);
         });
+    }
+
+    private static String optionSearch(String search) {
+        if (search == null || search.isBlank()) return null;
+        if (search.length() > 100)
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_ERROR, "Request validation failed",
+                    Map.of("search", "Search must be at most 100 characters"));
+        return search.trim();
     }
 
     public CategoryChange createCategory(Long userId, Long groupId, JsonNode json) {

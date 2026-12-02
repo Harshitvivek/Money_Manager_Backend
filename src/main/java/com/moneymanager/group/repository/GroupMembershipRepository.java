@@ -27,6 +27,16 @@ public interface GroupMembershipRepository extends JpaRepository<GroupMembership
 
     Page<GroupMembership> findByGroupIdAndStatus(Long groupId, String status, Pageable pageable);
 
+    @Query("""
+            select m from GroupMembership m, GroupIdentity i, User u
+            where m.groupId = :groupId and i.userId = m.userId and u.id = m.userId
+              and (:status is null or m.status = :status)
+              and (lower(i.username) like lower(concat('%', :search, '%')) escape '!'
+                   or lower(u.displayName) like lower(concat('%', :search, '%')) escape '!')
+            """)
+    Page<GroupMembership> search(@Param("groupId") Long groupId, @Param("status") String status,
+                                 @Param("search") String search, Pageable pageable);
+
     long countByGroupIdAndStatus(Long groupId, String status);
 
     /** Active owner/admins of a group (read under the group lock by callers that need a stable answer). */

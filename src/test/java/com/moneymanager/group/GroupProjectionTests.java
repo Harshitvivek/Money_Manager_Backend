@@ -1,18 +1,25 @@
 package com.moneymanager.group;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.mockingDetails;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.moneymanager.security.JwtService;
+import com.moneymanager.group.service.GroupProjectionService;
 import com.moneymanager.user.GroupIdentityTestSupport;
 import com.moneymanager.user.entity.User;
 import com.moneymanager.user.repository.UserRepository;
 import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.YearMonth;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.HashSet;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -24,6 +31,7 @@ import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
@@ -40,10 +48,12 @@ class GroupProjectionTests {
 
     @Autowired private MockMvc mvc;
     @Autowired private ObjectMapper mapper;
-    @Autowired private JdbcTemplate jdbc;
+    @MockitoSpyBean private JdbcTemplate jdbc;
+    @Autowired private GroupProjectionService projections;
     @Autowired private UserRepository users;
     @Autowired private PasswordEncoder passwords;
     @Autowired private JwtService jwt;
+    @Autowired private Clock dashboardClock;
     private int phone;
     private Actor alice;
     private Actor bob;
@@ -115,6 +125,48 @@ class GroupProjectionTests {
     }
 
     @Test
+    void inlineExpensePreviewAndRetryArePrivateAndDoNotWriteBeforePosting() throws Exception {
+        long group = createGroup(alice, "Trip", "SHARED_EXPENSES");
+        long a = myMembership(alice, group);
+        long b = join(bob, createLink(alice, group));
+        long money = account(alice, "Money", "MONEY", "CASH", "2000.00");
+        long person = account(alice, "Private counterparty", "PERSON", null, "0.00");
+        long food = category(alice, "Private category");
+        Map<String, Object> body = GroupExpenseTests.expense(groupRevision(group), "1000.00", "EXACT",
+                List.of(Map.of("membershipId", a, "amount", new BigDecimal("400.00")),
+                        Map.of("membershipId", b, "amount", new BigDecimal("600.00"))));
+        body.put("myPersonalPosting", Map.of("moneyAccountId", money, "expenseCategoryId", food,
+                "partyMappings", List.of(memberMapping(b, person))));
+        JsonNode preview = data(send(post(PROJECTIONS + "/draft-expenses/" + group + "/preview"), alice, null, body)
+                .andExpect(status().isOk()));
+        assertThat(preview.path("expenseAmount").decimalValue()).isEqualByComparingTo("400.00");
+        assertThat(preview.path("moneyChange").decimalValue()).isEqualByComparingTo("-1000.00");
+        assertThat(effects(preview.path("privateEffects"))).containsEntry(person, new BigDecimal("600.00"));
+        assertThat(count("personal_group_party_mappings")).isZero();
+        assertThat(count("group_expenses")).isZero();
+        send(post(PROJECTIONS + "/draft-expenses/" + group + "/preview"), bob, null, body)
+                .andExpect(status().is4xxClientError());
+        var first = send(post(GROUPS + "/" + group + "/expenses"), alice, "inline-shared", body)
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+        var retry = send(post(GROUPS + "/" + group + "/expenses"), alice, "inline-shared", body)
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+        assertThat(retry).isEqualTo(first);
+        long expense = mapper.readTree(first).path("data").path("resourceId").longValue();
+        assertThat(balance(money)).isEqualByComparingTo("1000.00");
+        assertThat(balance(person)).isEqualByComparingTo("600.00");
+        assertThat(projectionExpense(alice.user().getId(), expense)).isEqualByComparingTo("400.00");
+        assertThat(count("personal_group_projection_postings")).isEqualTo(1);
+        String otherView = mvc.perform(get(GROUPS + "/" + group + "/expenses/" + expense)
+                .header("Authorization", bob.bearer())).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(otherView).doesNotContain("Private counterparty", "Private category", "moneyAccountId", "partyMappings");
+        Map<String, Object> changed = new LinkedHashMap<>(body);
+        changed.put("description", "Changed");
+        send(post(GROUPS + "/" + group + "/expenses"), alice, "inline-shared", changed)
+                .andExpect(status().isConflict());
+    }
+
+    @Test
     void failedExplicitPrivatePostingRollsBackTheGroupExpense() throws Exception {
         long groupId = createGroup(alice, "Trip", "SHARED_EXPENSES");
         long aliceMembership = myMembership(alice, groupId);
@@ -137,6 +189,21 @@ class GroupProjectionTests {
         assertThat(count("personal_group_projection_heads")).isZero();
         assertThat(count("personal_group_projection_postings")).isZero();
         assertThat(count("personal_group_party_mappings")).isZero();
+        long insufficient = account(alice, "Small money", "MONEY", "CASH", "50.00");
+        body.put("myPersonalPosting", Map.of("moneyAccountId", insufficient,
+                "partyMappings", List.of(memberMapping(bobMembership, aliceBob))));
+        send(post(PROJECTIONS + "/draft-expenses/" + groupId + "/preview"), alice, null, body)
+                .andExpect(status().isConflict());
+        send(post(GROUPS + "/" + groupId + "/expenses"), alice, "insufficient-expense", body)
+                .andExpect(status().isConflict());
+        assertThat(balance(insufficient)).isEqualByComparingTo("50.00");
+        assertThat(count("group_expenses")).isZero();
+        assertThat(count("personal_group_party_mappings")).isZero();
+        body.put("myPersonalPosting", Map.of("moneyAccountId", aliceBob,
+                "partyMappings", List.of(memberMapping(bobMembership, aliceBob))));
+        send(post(GROUPS + "/" + groupId + "/expenses"), alice, "not-money", body)
+                .andExpect(status().isBadRequest());
+        assertThat(count("group_expenses")).isZero();
     }
 
     @Test
@@ -144,10 +211,11 @@ class GroupProjectionTests {
         long groupId = createGroup(alice, "Studio", "BUSINESS_EXPENSES");
         join(bob, createLink(alice, groupId));
         long businessPerson = account(bob, "Studio", "PERSON", null, "0.00");
+        long money = account(bob, "Claim money", "MONEY", "CASH", "1500.00");
         Map<String, Object> businessMapping = Map.of(
                 "partyKind", "BUSINESS",
                 "personAccountId", businessPerson);
-        Map<String, Object> privatePosting = Map.of("partyMappings", List.of(businessMapping));
+        Map<String, Object> privatePosting = Map.of("moneyAccountId", money, "partyMappings", List.of(businessMapping));
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("expectedGroupRevision", groupRevision(groupId));
         body.put("amount", new BigDecimal("1000.00"));
@@ -155,18 +223,465 @@ class GroupProjectionTests {
         body.put("description", "Supplies");
         body.put("myPersonalPosting", privatePosting);
 
+        JsonNode preview = data(send(post(PROJECTIONS + "/draft-expenses/" + groupId + "/preview"), bob, null, body)
+                .andExpect(status().isOk()));
+        assertThat(preview.path("expenseAmount").decimalValue()).isEqualByComparingTo("0.00");
+        assertThat(preview.path("moneyChange").decimalValue()).isEqualByComparingTo("-1000.00");
+        assertThat(effects(preview.path("privateEffects"))).containsEntry(businessPerson, new BigDecimal("1000.00"));
+        assertThat(count("personal_group_party_mappings")).isZero();
+
         var response = send(post(GROUPS + "/" + groupId + "/expenses"), bob, "business-claim", body)
                 .andReturn().getResponse();
         assertThat(response.getStatus()).as(response.getContentAsString()).isEqualTo(201);
         long expenseId = mapper.readTree(response.getContentAsString()).path("data").path("resourceId").longValue();
 
         assertThat(balance(businessPerson)).isEqualByComparingTo("1000.00");
+        assertThat(balance(money)).isEqualByComparingTo("500.00");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM personal_group_projection_expenses p "
                 + "JOIN personal_group_projection_heads h ON h.id=p.projection_head_id "
                 + "WHERE h.user_id=? AND h.source_id=?", Integer.class, bob.user().getId(), expenseId)).isZero();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM personal_group_projection_postings "
                 + "WHERE user_id=? AND source_kind='EXPENSE' AND source_id=?", Integer.class,
                 bob.user().getId(), expenseId)).isEqualTo(1);
+        jdbc.update("""
+                INSERT INTO personal_group_projection_expenses
+                  (projection_head_id, user_id, snapshot_id, category_id, amount, expense_date)
+                SELECT h.id, h.user_id, s.id, NULL, 0, s.transaction_date
+                FROM personal_group_projection_heads h
+                JOIN personal_group_projection_snapshots s ON s.projection_head_id=h.id
+                WHERE h.user_id=? AND h.source_kind='EXPENSE' AND h.source_id=?
+                """, bob.user().getId(), expenseId);
+        assertPersonalReports(bob, YearMonth.of(2026, 1), null, "0.00", 0);
+    }
+
+    @Test
+    void compensationPreviewAndRetryApplyOnceAndLateReceiptImportDoesNotApplyAgain() throws Exception {
+        long group = createGroup(alice, "Trip", "SHARED_EXPENSES");
+        long a = myMembership(alice, group);
+        long b = join(bob, createLink(alice, group));
+        Actor carol = actor("carol");
+        join(carol, createLink(alice, group));
+        long aliceMoney = account(alice, "Alice cash", "MONEY", "CASH", "2000.00");
+        long alicePerson = account(alice, "Alice counterparty", "PERSON", null, "0.00");
+        long aliceFood = category(alice, "Alice food");
+        long bobMoney = account(bob, "Bob cash", "MONEY", "CASH", "1000.00");
+        long bobPerson = account(bob, "Bob counterparty", "PERSON", null, "0.00");
+        long bobFood = category(bob, "Bob food");
+        Map<String, Object> body = GroupExpenseTests.expense(groupRevision(group), "1000.00", "EXACT",
+                List.of(Map.of("membershipId", a, "amount", new BigDecimal("400.00")),
+                        Map.of("membershipId", b, "amount", new BigDecimal("600.00"))));
+        body.put("myPersonalPosting", Map.of("moneyAccountId", aliceMoney, "expenseCategoryId", aliceFood,
+                "partyMappings", List.of(memberMapping(b, alicePerson))));
+        long expense = data(send(post(GROUPS + "/" + group + "/expenses"), alice, "comp-expense", body)
+                .andExpect(status().isCreated())).path("resourceId").longValue();
+        acceptExpense(bob, expense, "bob-share", projectionRequest(0, null, "PARTICIPANT_SHARE", bobFood, null,
+                List.of(memberMapping(a, bobPerson))));
+        long position = jdbc.queryForObject("SELECT id FROM group_positions WHERE group_id=?", Long.class, group);
+        long revision = jdbc.queryForObject("SELECT revision FROM group_positions WHERE id=?", Long.class, position);
+        long settlement = data(send(post(GROUPS + "/" + group + "/settlements"), bob, "comp-propose-settlement",
+                Map.of("positionId", position, "expectedPositionRevision", revision, "debtorMembershipId", b,
+                        "creditorMembershipId", a, "amount", new BigDecimal("300.00"),
+                        "transactionDate", "2026-01-11")).andExpect(status().isCreated()))
+                .path("resourceId").longValue();
+        long receipt = data(send(post(GROUPS + "/" + group + "/settlements/" + settlement + "/confirm"), alice,
+                "comp-confirm-settlement", Map.of("expectedRevision", 0, "expectedPositionRevision", revision))
+                .andExpect(status().isOk())).path("receiptId").longValue();
+        Map<String, Object> aliceReceipt = settlementRequest(0, null, 0, aliceMoney, b, alicePerson);
+        send(post(PROJECTIONS + "/settlements/" + receipt + "/accept"), alice, "alice-receipt", aliceReceipt)
+                .andExpect(status().isOk());
+        long compensation = data(send(post(GROUPS + "/" + group + "/settlements/" + settlement + "/compensations"),
+                alice, "comp-propose", Map.of("expectedReceiptRevision", 0, "amount", new BigDecimal("100.00"),
+                        "transactionDate", "2026-01-12", "reason", "Correct payment"))
+                .andExpect(status().isCreated())).path("resourceId").longValue();
+        send(post(GROUPS + "/" + group + "/settlement-compensations/" + compensation + "/confirm"), bob,
+                "comp-confirm", Map.of("expectedRevision", 0, "expectedReceiptRevision", 0))
+                .andExpect(status().isOk());
+        long compRevision = jdbc.queryForObject("SELECT revision FROM group_settlement_compensations WHERE id=?",
+                Long.class, compensation);
+        Map<String, Object> aliceComp = settlementRequest(compRevision, 0L, 1, aliceMoney, b, alicePerson);
+        String path = PROJECTIONS + "/settlement-compensations/" + compensation;
+        JsonNode preview = data(send(post(path + "/preview"), alice, null, aliceComp).andExpect(status().isOk()));
+        assertThat(preview.path("moneyChange").decimalValue()).isEqualByComparingTo("-100.00");
+        assertThat(effects(preview.path("privateEffects"))).containsEntry(alicePerson, new BigDecimal("100.00"));
+        send(post(path + "/preview"), carol, null, aliceComp).andExpect(status().isForbidden());
+        assertThat(compensationItem(alice, compensation).path("state").stringValue()).isEqualTo("REVIEW_REQUIRED");
+        var first = send(post(path + "/accept"), alice, "alice-comp", aliceComp).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        var retry = send(post(path + "/accept"), alice, "alice-comp", aliceComp).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(retry).isEqualTo(first);
+        assertThat(balance(aliceMoney)).isEqualByComparingTo("1200.00");
+        assertThat(balance(alicePerson)).isEqualByComparingTo("400.00");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM personal_group_projection_postings WHERE user_id=? "
+                + "AND component_kind='COMPENSATION' AND component_id=?", Integer.class,
+                alice.user().getId(), compensation)).isEqualTo(1);
+
+        Map<String, Object> bobReceipt = settlementRequest(0, null, 1, bobMoney, a, bobPerson);
+        JsonNode late = data(send(post(PROJECTIONS + "/settlements/" + receipt + "/preview"), bob, null, bobReceipt)
+                .andExpect(status().isOk()));
+        assertThat(late.path("moneyChange").decimalValue()).isEqualByComparingTo("-200.00");
+        send(post(PROJECTIONS + "/settlements/" + receipt + "/accept"), bob, "bob-late-receipt", bobReceipt)
+                .andExpect(status().isOk());
+        assertThat(balance(bobMoney)).isEqualByComparingTo("800.00");
+        assertThat(balance(bobPerson)).isEqualByComparingTo("-400.00");
+        JsonNode incorporated = compensationItem(bob, compensation);
+        assertThat(incorporated.path("state").stringValue()).isEqualTo("CURRENT");
+        assertThat(incorporated.path("pendingItems").get(0).path("status").stringValue()).isEqualTo("ACCEPTED");
+        JsonNode current = data(mvc.perform(get(PROJECTIONS).param("groupId", String.valueOf(group))
+                .param("state", "CURRENT").header("Authorization", bob.bearer())).andExpect(status().isOk()));
+        List<String> currentSources = new java.util.ArrayList<>();
+        current.path("items").forEach(row -> {
+            assertThat(row.path("state").stringValue()).isEqualTo("CURRENT");
+            currentSources.add(row.path("sourceKind").stringValue() + ":" + row.path("sourceId").longValue());
+        });
+        assertThat(currentSources).contains("SETTLEMENT:" + receipt, "COMPENSATION:" + compensation);
+        assertThat(current.path("totalElements").longValue()).isEqualTo(currentSources.size());
+        Map<String, Object> bobComp = settlementRequest(compRevision, 0L, 1, bobMoney, a, bobPerson);
+        send(post(path + "/preview"), bob, null, bobComp).andExpect(status().isConflict());
+        send(post(path + "/accept"), bob, "bob-duplicate-comp", bobComp).andExpect(status().isConflict());
+        assertThat(balance(bobMoney)).isEqualByComparingTo("800.00");
+        assertThat(balance(bobPerson)).isEqualByComparingTo("-400.00");
+        JsonNode balances = data(mvc.perform(get(GROUPS + "/" + group + "/balances")
+                .header("Authorization", alice.bearer())).andExpect(status().isOk()));
+        assertThat(balances.path("totalExpense").decimalValue()).isEqualByComparingTo("1000.00");
+        JsonNode positions = data(mvc.perform(get(GROUPS + "/" + group + "/positions")
+                .param("membershipId", String.valueOf(a)).header("Authorization", alice.bearer()))
+                .andExpect(status().isOk()));
+        assertThat(positions.path("items").get(0).path("amount").decimalValue()).isEqualByComparingTo("400.00");
+        JsonNode source = data(mvc.perform(get(PROJECTIONS + "/settlements/" + receipt + "/source")
+                .header("Authorization", bob.bearer())).andExpect(status().isOk()));
+        assertThat(source.path("groupId").longValue()).isEqualTo(group);
+        assertThat(source.path("settlementId").longValue()).isEqualTo(settlement);
+        mvc.perform(get(PROJECTIONS + "/settlements/" + receipt + "/source")
+                .header("Authorization", carol.bearer())).andExpect(status().isNotFound());
+        long memberRevision = jdbc.queryForObject("SELECT revision FROM group_memberships WHERE id=?", Long.class, b);
+        send(post(GROUPS + "/" + group + "/members/" + b + "/remove"), alice, null,
+                Map.of("expectedGroupRevision", groupRevision(group), "expectedMemberRevision", memberRevision))
+                .andExpect(status().isOk());
+        mvc.perform(get(PROJECTIONS + "/settlements/" + receipt + "/source")
+                .header("Authorization", bob.bearer())).andExpect(status().isOk());
+        mvc.perform(get(GROUPS + "/" + group + "/settlements/" + settlement)
+                .header("Authorization", bob.bearer())).andExpect(status().isOk());
+        assertThat(compensationItem(bob, compensation).path("state").stringValue()).isEqualTo("CURRENT");
+    }
+
+    @Test
+    void backlogPagesResolvedSourcesAndBatchesTheirHistory() throws Exception {
+        long group = createGroup(alice, "Backlog", "SHARED_EXPENSES");
+        long a = myMembership(alice, group);
+        long b = join(bob, createLink(alice, group));
+        long person = account(bob, "Alice", "PERSON", null, "0.00");
+        long food = category(bob, "Food");
+        Map<String, Object> initial = GroupExpenseTests.expense(groupRevision(group), "10.00", "EXACT",
+                List.of(Map.of("membershipId", a, "amount", new BigDecimal("5.00")),
+                        Map.of("membershipId", b, "amount", new BigDecimal("5.00"))));
+        long expense = data(send(post(GROUPS + "/" + group + "/expenses"), alice, "backlog-original", initial)
+                .andExpect(status().isCreated())).path("resourceId").longValue();
+        acceptExpense(bob, expense, "backlog-import", projectionRequest(0, null, "PARTICIPANT_SHARE", food, null,
+                List.of(memberMapping(a, person))));
+        for (int revision = 0; revision < 2; revision++) {
+            Map<String, Object> replacement = GroupExpenseTests.expense(groupRevision(group), "10.00", "EXACT",
+                    List.of(Map.of("membershipId", a, "amount", new BigDecimal(revision == 0 ? "4.00" : "3.00")),
+                            Map.of("membershipId", b, "amount", new BigDecimal(revision == 0 ? "6.00" : "7.00"))));
+            replacement.remove("expectedGroupRevision");
+            send(post(GROUPS + "/" + group + "/expenses/" + expense + "/corrections"), alice,
+                    "backlog-correction-" + revision, Map.of("expectedGroupRevision", groupRevision(group),
+                            "expectedRevision", revision, "reason", "Correct share", "replacement", replacement))
+                    .andExpect(status().isOk());
+        }
+        for (int i = 0; i < 19; i++) {
+            Map<String, Object> body = GroupExpenseTests.expense(groupRevision(group), "10.00", "EXACT",
+                    List.of(Map.of("membershipId", a, "amount", new BigDecimal("5.00")),
+                            Map.of("membershipId", b, "amount", new BigDecimal("5.00"))));
+            send(post(GROUPS + "/" + group + "/expenses"), alice, "backlog-extra-" + i, body)
+                    .andExpect(status().isCreated());
+        }
+        JsonNode review = data(mvc.perform(get(PROJECTIONS).param("groupId", String.valueOf(group))
+                .param("state", "REVIEW_REQUIRED").header("Authorization", bob.bearer()))
+                .andExpect(status().isOk()));
+        assertThat(review.path("totalElements").longValue()).isEqualTo(1);
+        JsonNode item = review.path("items").get(0);
+        assertThat(item.has("groupName")).isFalse();
+        assertThat(item.has("sourceLabel")).isFalse();
+        assertThat(item.path("sourceId").longValue()).isEqualTo(expense);
+        assertThat(item.path("acceptedSourceRevision").longValue()).isZero();
+        assertThat(item.path("latestSourceRevision").longValue()).isEqualTo(2);
+        assertThat(item.path("pendingItems").size()).isEqualTo(3);
+        assertThat(item.path("transactionIds").size()).isEqualTo(1);
+        JsonNode labelled = data(mvc.perform(get(PROJECTIONS).param("groupId", String.valueOf(group))
+                .param("state", "REVIEW_REQUIRED").param("includeSourceLabels", "true")
+                .header("Authorization", bob.bearer())).andExpect(status().isOk())).path("items").get(0);
+        assertThat(labelled.path("groupName").stringValue()).isEqualTo("Backlog");
+        assertThat(labelled.path("sourceLabel").stringValue()).startsWith("Shared expense: ");
+        JsonNode untracked = data(mvc.perform(get(PROJECTIONS).param("groupId", String.valueOf(group))
+                .param("state", "NOT_TRACKING").header("Authorization", bob.bearer()))
+                .andExpect(status().isOk()));
+        assertThat(untracked.path("totalElements").longValue()).isEqualTo(19);
+        untracked.path("items").forEach(row -> assertThat(row.path("state").stringValue()).isEqualTo("NOT_TRACKING"));
+        assertThat(data(mvc.perform(get(PROJECTIONS).param("state", "CURRENT")
+                .header("Authorization", bob.bearer())).andExpect(status().isOk()))
+                .path("totalElements").longValue()).isZero();
+        jdbc.update("UPDATE personal_group_projection_heads SET state='AWAITING_ACCOUNT' WHERE user_id=? "
+                + "AND source_kind='EXPENSE' AND source_id=?", bob.user().getId(), expense);
+        JsonNode awaiting = data(mvc.perform(get(PROJECTIONS).param("state", "AWAITING_ACCOUNT")
+                .header("Authorization", bob.bearer())).andExpect(status().isOk()));
+        assertThat(awaiting.path("totalElements").longValue()).isEqualTo(1);
+        assertThat(awaiting.path("items").get(0).path("state").stringValue()).isEqualTo("AWAITING_ACCOUNT");
+
+        var seen = new HashSet<Long>();
+        for (int page = 0; page < 7; page++) {
+            JsonNode result = data(mvc.perform(get(PROJECTIONS).param("groupId", String.valueOf(group))
+                    .param("page", String.valueOf(page)).param("size", "3").header("Authorization", bob.bearer()))
+                    .andExpect(status().isOk()));
+            assertThat(result.path("totalElements").longValue()).isEqualTo(20);
+            result.path("items").forEach(row -> assertThat(seen.add(row.path("sourceId").longValue())).isTrue());
+        }
+        assertThat(seen).hasSize(20);
+
+        clearInvocations(jdbc);
+        assertThat(projections.list(bob.user().getId(), group, null, 0, 1, true).items()).hasSize(1);
+        long one = sqlCalls();
+        clearInvocations(jdbc);
+        assertThat(projections.list(bob.user().getId(), group, null, 0, 20, true).items()).hasSize(20);
+        long twenty = sqlCalls();
+        assertThat(one).isGreaterThan(0);
+        assertThat(twenty).isEqualTo(one);
+        System.out.printf("Reconciliation JdbcTemplate query calls: 1 row=%d, 20 rows=%d%n", one, twenty);
+
+        Actor outsider = actor("outsider");
+        mvc.perform(get(PROJECTIONS).param("groupId", String.valueOf(group))
+                .header("Authorization", outsider.bearer())).andExpect(status().isNotFound());
+        long memberRevision = jdbc.queryForObject("SELECT revision FROM group_memberships WHERE id=?", Long.class, b);
+        send(post(GROUPS + "/" + group + "/members/" + b + "/remove"), alice, null,
+                Map.of("expectedGroupRevision", groupRevision(group), "expectedMemberRevision", memberRevision))
+                .andExpect(status().isOk());
+        JsonNode former = data(mvc.perform(get(PROJECTIONS).param("groupId", String.valueOf(group))
+                .header("Authorization", bob.bearer())).andExpect(status().isOk()));
+        assertThat(former.path("totalElements").longValue()).isEqualTo(20);
+    }
+
+    private long sqlCalls() {
+        return mockingDetails(jdbc).getInvocations().stream()
+                .filter(call -> (call.getMethod().getName().equals("query")
+                        || call.getMethod().getName().equals("queryForObject"))
+                        && call.getArguments().length > 0 && call.getArguments()[0] instanceof String)
+                .count();
+    }
+
+    private JsonNode compensationItem(Actor actor, long compensation) throws Exception {
+        JsonNode page = data(mvc.perform(get(PROJECTIONS).header("Authorization", actor.bearer()))
+                .andExpect(status().isOk()));
+        for (JsonNode item : page.path("items")) {
+            if ("COMPENSATION".equals(item.path("sourceKind").stringValue())
+                    && item.path("sourceId").longValue() == compensation) return item;
+        }
+        throw new AssertionError("Missing compensation reconciliation item");
+    }
+
+    private Map<String, Object> settlementRequest(long source, Long projection, long receiptRevision,
+            long money, long member, long person) {
+        Map<String, Object> request = new LinkedHashMap<>();
+        request.put("expectedSourceRevision", source);
+        request.put("expectedProjectionRevision", projection);
+        request.put("expectedReceiptRevision", receiptRevision);
+        request.put("moneyAccountId", money);
+        request.put("partyMappings", List.of(memberMapping(member, person)));
+        return request;
+    }
+
+    @Test
+    void sharedExpenseReportCorrectionThenSettlement() throws Exception {
+        YearMonth month = YearMonth.now(dashboardClock);
+        long group = createGroup(alice, "Trip", "SHARED_EXPENSES");
+        long a = myMembership(alice, group);
+        long b = join(bob, createLink(alice, group));
+        long money = account(alice, "Bank", "MONEY", "BANK", "2000.00");
+        long person = account(alice, "Bob", "PERSON", null, "0.00");
+        long food = category(alice, "Food");
+        Map<String, Object> initial = GroupExpenseTests.expense(groupRevision(group), "1000.00", "EXACT",
+                List.of(Map.of("membershipId", a, "amount", new BigDecimal("400.00")),
+                        Map.of("membershipId", b, "amount", new BigDecimal("600.00"))));
+        initial.put("transactionDate", month.atDay(1).toString());
+        long expense = data(send(post(GROUPS + "/" + group + "/expenses"), alice, "flow-expense", initial)
+                .andExpect(status().isCreated())).path("resourceId").longValue();
+        acceptExpense(alice, expense, "flow-import", projectionRequest(0, null, "PAYER_LINKED", food, money,
+                List.of(memberMapping(b, person))));
+        assertPersonalReports(alice, month, food, "400.00", 1);
+        Map<String, Object> replacement = GroupExpenseTests.expense(groupRevision(group), "1000.00", "EXACT",
+                List.of(Map.of("membershipId", a, "amount", new BigDecimal("300.00")),
+                        Map.of("membershipId", b, "amount", new BigDecimal("700.00"))));
+        replacement.remove("expectedGroupRevision");
+        replacement.put("transactionDate", month.atDay(1).toString());
+        send(post(GROUPS + "/" + group + "/expenses/" + expense + "/corrections"), alice, "flow-correction",
+                Map.of("expectedGroupRevision", groupRevision(group), "expectedRevision", 0,
+                        "reason", "Correct share", "replacement", replacement,
+                        "myPersonalPosting", Map.of("moneyAccountId", money, "expenseCategoryId", food,
+                                "partyMappings", List.of(memberMapping(b, person)))))
+                .andExpect(status().isOk());
+        assertPersonalReports(alice, month, food, "300.00", 1);
+        assertThat(balance(money)).isEqualByComparingTo("1000.00");
+        assertThat(balance(person)).isEqualByComparingTo("700.00");
+        long position = jdbc.queryForObject("SELECT id FROM group_positions WHERE group_id=?", Long.class, group);
+        long revision = jdbc.queryForObject("SELECT revision FROM group_positions WHERE id=?", Long.class, position);
+        long settlement = data(send(post(GROUPS + "/" + group + "/settlements"), bob, "flow-propose",
+                Map.of("positionId", position, "expectedPositionRevision", revision, "debtorMembershipId", b,
+                        "creditorMembershipId", a, "amount", new BigDecimal("100.00"),
+                        "transactionDate", month.atDay(2).toString())).andExpect(status().isCreated()))
+                .path("resourceId").longValue();
+        long receipt = data(send(post(GROUPS + "/" + group + "/settlements/" + settlement + "/confirm"),
+                alice, "flow-confirm", Map.of("expectedRevision", 0, "expectedPositionRevision", revision))
+                .andExpect(status().isOk())).path("receiptId").longValue();
+        send(post(PROJECTIONS + "/settlements/" + receipt + "/accept"), alice, "flow-receipt",
+                settlementRequest(0, null, 0, money, b, person)).andExpect(status().isOk());
+        assertThat(balance(money)).isEqualByComparingTo("1100.00");
+        assertThat(balance(person)).isEqualByComparingTo("600.00");
+        assertPersonalReports(alice, month, food, "300.00", 1);
+    }
+
+    @Test
+    void acceptedExpenseIsCountedOnceAcrossCorrectionsReversalAndSettlements() throws Exception {
+        YearMonth month = YearMonth.now(dashboardClock);
+        YearMonth nextMonth = month.plusMonths(1);
+        long groupId = createGroup(alice, "Trip", "SHARED_EXPENSES");
+        long a = myMembership(alice, groupId);
+        long b = join(bob, createLink(alice, groupId));
+        long money = account(alice, "Bank", "MONEY", "BANK", "2000.00");
+        long person = account(alice, "Bob", "PERSON", null, "0.00");
+        long food = category(alice, "Food");
+        long travel = category(alice, "Travel");
+        Map<String, Object> initial = GroupExpenseTests.expense(groupRevision(groupId), "1000.00", "EXACT",
+                List.of(Map.of("membershipId", a, "amount", new BigDecimal("400.00")),
+                        Map.of("membershipId", b, "amount", new BigDecimal("600.00"))));
+        initial.put("transactionDate", month.atDay(1).toString());
+        long expenseId = data(send(post(GROUPS + "/" + groupId + "/expenses"), alice, "expense", initial)
+                .andExpect(status().isCreated())).path("resourceId").longValue();
+        assertPersonalReports(alice, month, null, "0.00", 0);
+        acceptExpense(alice, expenseId, "link", projectionRequest(0, null, "PAYER_LINKED", food, money,
+                List.of(memberMapping(b, person))));
+        assertThat(balance(money)).isEqualByComparingTo("1000.00");
+        assertThat(balance(person)).isEqualByComparingTo("600.00");
+        assertPersonalReports(alice, month, food, "400.00", 1);
+        assertPersonalReports(bob, month, null, "0.00", 0);
+        JsonNode summary = data(mvc.perform(get("/api/v1/dashboard/summary")
+                .header("Authorization", alice.bearer())).andExpect(status().isOk()));
+        assertThat(summary.path("currentPeriodExpenses").decimalValue()).isEqualByComparingTo("400.00");
+
+        Map<String, Object> groupOnly = GroupExpenseTests.expense(groupRevision(groupId), "20.00", "EQUAL",
+                List.of(Map.of("membershipId", a)));
+        groupOnly.put("transactionDate", month.atDay(1).toString());
+        send(post(GROUPS + "/" + groupId + "/expenses"), alice, "group-only", groupOnly)
+                .andExpect(status().isCreated());
+        assertPersonalReports(alice, month, food, "400.00", 1);
+
+        long position = jdbc.queryForObject("SELECT id FROM group_positions WHERE group_id=?", Long.class, groupId);
+        long positionRevision = jdbc.queryForObject("SELECT revision FROM group_positions WHERE id=?", Long.class, position);
+        long settlement = data(send(post(GROUPS + "/" + groupId + "/settlements"), bob, "propose",
+                Map.of("positionId", position, "expectedPositionRevision", positionRevision,
+                        "debtorMembershipId", b, "creditorMembershipId", a, "amount", new BigDecimal("100.00"),
+                        "transactionDate", month.atDay(2).toString())).andExpect(status().isCreated()))
+                .path("resourceId").longValue();
+        long receipt = data(send(post(GROUPS + "/" + groupId + "/settlements/" + settlement + "/confirm"),
+                alice, "confirm", Map.of("expectedRevision", 0, "expectedPositionRevision", positionRevision))
+                .andExpect(status().isOk())).path("receiptId").longValue();
+        Map<String, Object> settlementLink = new LinkedHashMap<>();
+        settlementLink.put("expectedSourceRevision", 0);
+        settlementLink.put("expectedProjectionRevision", null);
+        settlementLink.put("expectedReceiptRevision", 0);
+        settlementLink.put("moneyAccountId", money);
+        settlementLink.put("partyMappings", List.of(memberMapping(b, person)));
+        send(post(PROJECTIONS + "/settlements/" + receipt + "/accept"), alice, "settlement-link", settlementLink)
+                .andExpect(status().isOk());
+        assertPersonalReports(alice, month, food, "400.00", 1);
+
+        List<Long> transactionIds = jdbc.queryForList("SELECT transaction_id FROM personal_group_projection_postings "
+                + "WHERE user_id=? AND transaction_id IS NOT NULL ORDER BY id", Long.class, alice.user().getId());
+        assertThat(transactionIds).hasSize(2);
+        JsonNode expenseTransaction = data(mvc.perform(get("/api/v1/transactions/" + transactionIds.get(0))
+                .header("Authorization", alice.bearer()).header("X-Financial-Contract", "2"))
+                .andExpect(status().isOk()));
+        assertThat(expenseTransaction.path("groupSource").path("groupId").longValue()).isEqualTo(groupId);
+        assertThat(expenseTransaction.path("groupSource").path("sourceId").longValue()).isEqualTo(expenseId);
+        assertThat(expenseTransaction.path("groupSource").has("settlementId")).isFalse();
+        JsonNode settlementTransaction = data(mvc.perform(get("/api/v1/transactions/" + transactionIds.get(1))
+                .header("Authorization", alice.bearer()).header("X-Financial-Contract", "2"))
+                .andExpect(status().isOk()));
+        assertThat(settlementTransaction.path("groupSource").path("settlementId").longValue()).isEqualTo(settlement);
+        mvc.perform(get("/api/v1/transactions/" + transactionIds.get(0))
+                .header("Authorization", bob.bearer()).header("X-Financial-Contract", "2"))
+                .andExpect(status().isNotFound());
+
+        int entriesBefore = count("account_entries");
+        int revisionsBefore = count("transaction_revisions");
+        BigDecimal moneyBefore = balance(money);
+        BigDecimal personBefore = balance(person);
+        for (Long transactionId : transactionIds) {
+            jdbc.update("DELETE FROM transaction_dependencies WHERE transaction_id=?", transactionId);
+            send(put("/api/v1/transactions/" + transactionId), alice, "generic-edit-" + transactionId,
+                    Map.of("type", "EXPENSE", "amount", new BigDecimal("1.00"), "transactionDate",
+                            month.atDay(1).toString(), "sourceAccountId", money, "categoryId", food))
+                    .andExpect(status().isConflict());
+            send(post("/api/v1/transactions/" + transactionId + "/reverse"), alice,
+                    "generic-reverse-" + transactionId, Map.of()).andExpect(status().isConflict());
+            assertThat(jdbc.queryForObject("SELECT revision FROM financial_transactions WHERE id=?",
+                    Integer.class, transactionId)).isZero();
+        }
+        assertThat(count("account_entries")).isEqualTo(entriesBefore);
+        assertThat(count("transaction_revisions")).isEqualTo(revisionsBefore);
+        assertThat(balance(money)).isEqualByComparingTo(moneyBefore);
+        assertThat(balance(person)).isEqualByComparingTo(personBefore);
+
+        Map<String, Object> replacement = GroupExpenseTests.expense(groupRevision(groupId), "1000.00", "EXACT",
+                List.of(Map.of("membershipId", a, "amount", new BigDecimal("300.00")),
+                        Map.of("membershipId", b, "amount", new BigDecimal("700.00"))));
+        replacement.remove("expectedGroupRevision");
+        replacement.put("transactionDate", nextMonth.atDay(1).toString());
+        send(post(GROUPS + "/" + groupId + "/expenses/" + expenseId + "/corrections"), alice, "correct",
+                Map.of("expectedGroupRevision", groupRevision(groupId), "expectedRevision", 0,
+                        "reason", "Correct share and date", "replacement", replacement,
+                        "myPersonalPosting", Map.of("moneyAccountId", money, "expenseCategoryId", travel,
+                                "partyMappings", List.of(memberMapping(b, person)))))
+                .andExpect(status().isOk());
+        assertPersonalReports(alice, month, null, "0.00", 0);
+        assertPersonalReports(alice, nextMonth, travel, "300.00", 1);
+        send(post(GROUPS + "/" + groupId + "/expenses/" + expenseId + "/reverse"), alice, "reverse",
+                Map.of("expectedGroupRevision", groupRevision(groupId), "expectedRevision", 1,
+                        "reason", "Reversed")).andExpect(status().isOk());
+        assertPersonalReports(alice, nextMonth, null, "0.00", 0);
+        send(post("/api/v1/transactions"), alice, "ordinary-expense",
+                Map.of("type", "EXPENSE", "amount", new BigDecimal("1.00"), "transactionDate",
+                        month.atDay(1).toString(), "sourceAccountId", money, "categoryId", food))
+                .andExpect(status().isCreated());
+        JsonNode mixed = data(mvc.perform(get("/api/v1/transactions")
+                .header("Authorization", alice.bearer()).header("X-Financial-Contract", "2"))
+                .andExpect(status().isOk()));
+        List<String> types = new java.util.ArrayList<>();
+        mixed.path("items").forEach(row -> types.add(row.path("type").stringValue()));
+        assertThat(types).contains("EXPENSE", "GROUP_EXPENSE", "GROUP_SETTLEMENT");
+        mvc.perform(get("/api/v1/transactions").header("Authorization", alice.bearer()))
+                .andExpect(status().isConflict());
+    }
+
+    private void assertPersonalReports(Actor actor, YearMonth month, Long categoryId, String amount, int count)
+            throws Exception {
+        String query = "?year=" + month.getYear() + "&month=" + month.getMonthValue();
+        JsonNode monthly = data(mvc.perform(get("/api/v1/reports/monthly-summary" + query)
+                .header("Authorization", actor.bearer())).andExpect(status().isOk()));
+        assertThat(monthly.path("totalExpenses").decimalValue()).isEqualByComparingTo(amount);
+        assertThat(monthly.path("transactionCount").intValue()).isEqualTo(count);
+        JsonNode dashboard = data(mvc.perform(get("/api/v1/dashboard/monthly-summary" + query)
+                .header("Authorization", actor.bearer())).andExpect(status().isOk()));
+        assertThat(dashboard.path("expenses").decimalValue()).isEqualByComparingTo(amount);
+        JsonNode categoryReport = data(mvc.perform(get("/api/v1/reports/category-summary")
+                .param("type", "EXPENSE").param("fromDate", month.atDay(1).toString())
+                .param("toDate", month.atEndOfMonth().toString()).header("Authorization", actor.bearer()))
+                .andExpect(status().isOk()));
+        assertThat(categoryReport.path("totalAmount").decimalValue()).isEqualByComparingTo(amount);
+        assertThat(categoryReport.path("categories").size()).isEqualTo(categoryId == null ? 0 : 1);
+        if (categoryId != null) {
+            JsonNode item = categoryReport.path("categories").get(0);
+            assertThat(item.path("categoryId").longValue()).isEqualTo(categoryId);
+            assertThat(item.path("transactionCount").intValue()).isEqualTo(count);
+        }
     }
 
     private String acceptExpense(Actor actor, long expenseId, String key, Map<String, Object> request) throws Exception {

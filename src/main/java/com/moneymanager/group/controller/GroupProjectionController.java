@@ -4,6 +4,8 @@ import com.moneymanager.common.dto.ApiResponse;
 import com.moneymanager.group.dto.GroupProjectionDtos.ProjectionAck;
 import com.moneymanager.group.dto.GroupProjectionDtos.ProjectionPage;
 import com.moneymanager.group.dto.GroupProjectionDtos.ProjectionPreview;
+import com.moneymanager.group.dto.GroupProjectionDtos.DraftProjectionPreview;
+import com.moneymanager.group.service.GroupExpenseService;
 import com.moneymanager.group.service.GroupProjectionService;
 import java.util.List;
 import org.springframework.http.MediaType;
@@ -27,19 +29,34 @@ import tools.jackson.databind.ObjectReader;
 @RequestMapping("/api/v1/users/me/group-projections")
 public class GroupProjectionController {
     private final GroupProjectionService projections;
+    private final GroupExpenseService expenses;
     private final ObjectReader exactReader;
 
-    public GroupProjectionController(GroupProjectionService projections, ObjectMapper mapper) {
+    public GroupProjectionController(GroupProjectionService projections, GroupExpenseService expenses, ObjectMapper mapper) {
         this.projections = projections;
+        this.expenses = expenses;
         this.exactReader = mapper.readerFor(JsonNode.class).with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+    }
+
+    @PostMapping("/draft-expenses/{groupId}/preview")
+    public ApiResponse<DraftProjectionPreview> previewDraftExpense(@AuthenticationPrincipal Long userId,
+            @PathVariable Long groupId, @RequestBody(required = false) String body) {
+        return ApiResponse.success(expenses.previewPersonal(userId, groupId, json(body)));
     }
 
     @GetMapping
     public ApiResponse<ProjectionPage> list(@AuthenticationPrincipal Long userId,
             @RequestParam(required = false) Long groupId, @RequestParam(required = false) String state,
             @RequestParam(required = false, defaultValue = "0") int page,
-            @RequestParam(required = false, defaultValue = "20") int size) {
-        return ApiResponse.success(projections.list(userId, groupId, state, page, size));
+            @RequestParam(required = false, defaultValue = "20") int size,
+            @RequestParam(required = false, defaultValue = "false") boolean includeSourceLabels) {
+        return ApiResponse.success(projections.list(userId, groupId, state, page, size, includeSourceLabels));
+    }
+
+    @GetMapping("/settlements/{receiptId}/source")
+    public ApiResponse<com.moneymanager.group.dto.GroupProjectionDtos.SettlementSource> settlementSource(
+            @AuthenticationPrincipal Long userId, @PathVariable Long receiptId) {
+        return ApiResponse.success(projections.settlementSource(userId, receiptId));
     }
 
     @PostMapping("/expenses/{expenseId}/preview")
@@ -66,6 +83,12 @@ public class GroupProjectionController {
             @RequestHeader(value = "Idempotency-Key", required = false) String key,
             @RequestBody(required = false) String body) {
         return stored(projections.acceptSettlement(userId, receiptId, key, json(body)));
+    }
+
+    @PostMapping("/settlement-compensations/{compensationId}/preview")
+    public ApiResponse<ProjectionPreview> previewCompensation(@AuthenticationPrincipal Long userId,
+            @PathVariable Long compensationId, @RequestBody(required = false) String body) {
+        return ApiResponse.success(projections.previewCompensation(userId, compensationId, json(body)));
     }
 
     @PostMapping(value = "/settlement-compensations/{compensationId}/accept", produces = MediaType.APPLICATION_JSON_VALUE)

@@ -14,6 +14,9 @@ public interface UserRepository extends JpaRepository<User, Long> {
     Optional<User> findByMobileNumber(String mobileNumber);
     boolean existsByMobileNumber(String mobileNumber);
 
+    @Query("select user.id from User user where user.mobileNumber = :mobileNumber")
+    Optional<Long> findIdByMobileNumber(@Param("mobileNumber") String mobileNumber);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select user from User user where user.id = :id")
     Optional<User> findByIdForUpdate(@Param("id") Long id);

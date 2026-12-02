@@ -42,6 +42,7 @@ import com.moneymanager.group.entity.GroupFinancialEvent;
 import com.moneymanager.group.entity.GroupMembership;
 import com.moneymanager.group.entity.GroupPosition;
 import com.moneymanager.group.repository.GroupBusinessEntityRepository;
+import com.moneymanager.group.repository.GroupBalanceReader;
 import com.moneymanager.group.repository.GroupCategoryRepository;
 import com.moneymanager.group.repository.GroupExpenseAllocationRepository;
 import com.moneymanager.group.repository.GroupExpenseRepository;
@@ -123,6 +124,7 @@ public class GroupExpenseService {
     private final GroupExpenseAllocationRepository allocations;
     private final GroupPositionRepository positions;
     private final GroupFinancialEventRepository events;
+    private final GroupBalanceReader balanceReader;
     private final GroupBusinessEntityRepository businessEntities;
     private final FinancialIdempotencyStore idempotency;
     private final ObjectProvider<GroupPositionChangeListener> listeners;
@@ -134,6 +136,7 @@ public class GroupExpenseService {
                                GroupCategoryRepository categories, GroupExpenseRepository expenses,
                                GroupExpenseRevisionRepository revisions, GroupExpenseAllocationRepository allocations,
                                GroupPositionRepository positions, GroupFinancialEventRepository events,
+                               GroupBalanceReader balanceReader,
                                GroupBusinessEntityRepository businessEntities, FinancialIdempotencyStore idempotency,
                                ObjectProvider<GroupPositionChangeListener> listeners,
                                ObjectProvider<GroupProjectionService> projections) {
@@ -148,6 +151,7 @@ public class GroupExpenseService {
         this.allocations = allocations;
         this.positions = positions;
         this.events = events;
+        this.balanceReader = balanceReader;
         this.businessEntities = businessEntities;
         this.idempotency = idempotency;
         this.listeners = listeners;
@@ -231,13 +235,23 @@ public class GroupExpenseService {
         });
     }
 
+    public com.moneymanager.group.dto.GroupProjectionDtos.DraftProjectionPreview previewPersonal(
+            Long userId, Long groupId, JsonNode json) {
+        Draft draft = parse(json);
+        ExpensePreview preview = preview(userId, groupId, json);
+        GroupProjectionService projectionService = projections.getIfAvailable();
+        if (projectionService == null)
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.FEATURE_DISABLED, "Personal projections are not enabled");
+        return projectionService.previewNewExpense(userId, preview, draft.privatePosting());
+    }
+
     /**
      * Posts a shared or business expense atomically. Lock order: actor and participant users (ascending), idempotency
      * replay, group row, memberships (ascending), category, then the payer's pair positions (ascending) or the
      * claimant's business claim position, then appends.
      */
     public StoredResponse create(Long userId, Long groupId, String key, JsonNode json) {
-        requireAnyEnabled();
+        if (!enabled() && !businessEnabled() && !idempotency.hasRecord(userId, key)) requireAnyEnabled();
         FinancialIdempotencyStore.validateKey(key);
         Draft draft = parse(json);
         Object canonical = draft.split() == null ? businessPayload(groupId, draft) : payload(groupId, draft);
@@ -250,6 +264,7 @@ public class GroupExpenseService {
             User actor = access.lockUsers(userId, participantsRead.stream().map(GroupMembership::getUserId).toList());
             Optional<StoredResponse> replay = idempotency.replay(userId, key, CREATE_OPERATION, fingerprint);
             if (replay.isPresent()) return replay.get();
+            requireAnyEnabled();
             if (mineRead.isEmpty()) throw GroupAccess.groupNotFound();
             Set<Long> lockIds = new LinkedHashSet<>();
             lockIds.add(mineRead.get().getId());
@@ -519,7 +534,7 @@ public class GroupExpenseService {
 
     /** Correction by the active author: appends a CORRECTED revision, its allocations and adjustment events. */
     public StoredResponse correct(Long userId, Long groupId, Long expenseId, String key, JsonNode json) {
-        requireAnyEnabled();
+        if (!enabled() && !businessEnabled() && !idempotency.hasRecord(userId, key)) requireAnyEnabled();
         FinancialIdempotencyStore.validateKey(key);
         Change change = parseChange(json, true, true);
         Object canonical = correctionPayload(groupId, expenseId, change);
@@ -530,7 +545,7 @@ public class GroupExpenseService {
 
     /** Reversal by the active author: appends a REVERSED revision and the events that cancel the expense's obligations. */
     public StoredResponse reverse(Long userId, Long groupId, Long expenseId, String key, JsonNode json) {
-        requireAnyEnabled();
+        if (!enabled() && !businessEnabled() && !idempotency.hasRecord(userId, key)) requireAnyEnabled();
         FinancialIdempotencyStore.validateKey(key);
         Change change = parseChange(json, false, true);
         Object canonical = new ReversePayload(REVERSE_SCHEMA, groupId, expenseId, change.expectedGroupRevision(),
@@ -556,6 +571,7 @@ public class GroupExpenseService {
             User actor = access.lockUsers(userId, participantsRead.stream().map(GroupMembership::getUserId).toList());
             Optional<StoredResponse> replay = idempotency.replay(userId, key, operation, fingerprint);
             if (replay.isPresent()) return replay.get();
+            requireAnyEnabled();
             if (mineRead.isEmpty()) throw GroupAccess.groupNotFound();
             Set<Long> lockIds = new LinkedHashSet<>();
             lockIds.add(mineRead.get().getId());
@@ -882,9 +898,8 @@ public class GroupExpenseService {
             Map<Long, List<GroupExpenseAllocation>> rowsOf = numbers.isEmpty() ? Map.of()
                     : allocations.findByExpenseIdAndRevisionInOrderByRevisionAscMembershipIdAsc(expenseId, numbers)
                     .stream().collect(Collectors.groupingBy(GroupExpenseAllocation::getRevision));
-            Map<Long, List<GroupFinancialEvent>> eventsOf = events.findByExpenseIdOrderByIdAsc(expenseId).stream()
-                    .filter(e -> full || me.getId().equals(e.getDebtorMembershipId())
-                            || me.getId().equals(e.getCreditorMembershipId()))
+            Map<Long, List<GroupFinancialEvent>> eventsOf = numbers.isEmpty() ? Map.of()
+                    : events.forExpenseRevisions(expenseId, numbers, full ? null : me.getId()).stream()
                     .collect(Collectors.groupingBy(GroupFinancialEvent::getExpenseRevision));
             Set<Long> ids = new LinkedHashSet<>();
             page.getContent().forEach(r -> {
@@ -1023,27 +1038,21 @@ public class GroupExpenseService {
                     throw GroupAccess.permissionDenied("Former members can view only their own positions");
                 filter = me.getId();
             }
-            List<GroupPosition> all = positions.findForGroup(groupId, filter);
-            Map<Long, BigDecimal> signed = ledger(groupId).signed();
-            List<GroupPosition> selected = all.stream()
-                    .filter(p -> !outstandingOnly || signed.getOrDefault(p.getId(), BigDecimal.ZERO).signum() != 0)
-                    .toList();
-            List<GroupPosition> slice = slice(selected, pageable);
-            Directory directory = directory(slice.stream()
-                    .flatMap(p -> Stream.of(p.getLowerMembershipId(), p.getHigherMembershipId(), p.getEmployeeMembershipId()))
+            Page<GroupBalanceReader.Position> page = balanceReader.positions(groupId, filter, outstandingOnly, pageable);
+            Directory directory = directory(page.getContent().stream()
+                    .flatMap(p -> Stream.of(p.lower(), p.higher(), p.employee()))
                     .filter(java.util.Objects::nonNull).toList());
-            List<PositionResponse> items = slice.stream().map(p -> {
-                boolean claim = GroupPosition.BUSINESS_CLAIM.equals(p.getKind());
-                PositionParty first = claim ? businessParty(caller.group(), p.getBusinessEntityId())
-                        : directory.party(p.getLowerMembershipId());
-                PositionParty second = directory.party(claim ? p.getEmployeeMembershipId() : p.getHigherMembershipId());
-                BigDecimal balance = signed.getOrDefault(p.getId(), BigDecimal.ZERO).setScale(2);
+            List<PositionResponse> items = page.getContent().stream().map(p -> {
+                boolean claim = GroupPosition.BUSINESS_CLAIM.equals(p.kind());
+                PositionParty first = claim ? businessParty(caller.group(), p.business()) : directory.party(p.lower());
+                PositionParty second = directory.party(claim ? p.employee() : p.higher());
+                BigDecimal balance = p.signed().setScale(2);
                 PositionParty debtor = balance.signum() > 0 ? first : balance.signum() < 0 ? second : null;
                 PositionParty creditor = balance.signum() > 0 ? second : balance.signum() < 0 ? first : null;
-                return new PositionResponse(p.getId(), p.getKind(), p.getRevision(), List.of(first, second), debtor,
+                return new PositionResponse(p.id(), p.kind(), p.revision(), List.of(first, second), debtor,
                         creditor, balance.abs());
             }).toList();
-            return page(items, selected.size(), pageable);
+            return PageResponse.of(page, items);
         });
     }
 
@@ -1058,27 +1067,33 @@ public class GroupExpenseService {
             GroupMembership me = caller.membership();
             ExpenseGroup group = caller.group();
             boolean business = isBusiness(group);
-            Map<Long, BigDecimal> paid = sums(expenses.paidByAuthor(groupId));
-            Map<Long, BigDecimal> share = business ? null : sums(allocations.shareByMember(groupId));
-            Ledger ledger = ledger(groupId);
             String currency = group.getCurrency();
             if (!me.isActive()) {
-                List<MemberBalance> items = pageable.getPageNumber() == 0
-                        ? List.of(balance(me, views.people(List.of(me.getUserId())), paid, share, ledger.memberNet()))
-                        : List.of();
+                List<MemberBalance> items = List.of();
+                if (pageable.getPageNumber() == 0) {
+                    List<Long> ids = List.of(me.getId());
+                    items = List.of(balance(me, views.people(List.of(me.getUserId())), balanceReader.paid(groupId, ids),
+                            business ? null : balanceReader.share(groupId, ids), balanceReader.net(groupId, ids)));
+                }
                 return new BalancesResponse(groupId, currency, PERSONAL_SLICE, null, null,
                         new PageResponse<>(items, pageable.getPageNumber(), pageable.getPageSize(), 1, 1),
                         group.getGroupType(), null);
             }
             Page<GroupMembership> page = memberships.findByGroupId(groupId,
                     PageRequest.of(pageable.getPageNumber(), pageable.getPageSize(), Sort.by(Sort.Direction.ASC, "id")));
+            List<Long> ids = page.getContent().stream().map(GroupMembership::getId).toList();
+            Map<Long, BigDecimal> paid = balanceReader.paid(groupId, ids);
+            Map<Long, BigDecimal> share = business ? null : balanceReader.share(groupId, ids);
+            Map<Long, BigDecimal> net = balanceReader.net(groupId, ids);
             GroupViews.People people = views.people(page.getContent().stream().map(GroupMembership::getUserId).toList());
             Object[] totals = expenses.postedTotals(groupId).get(0);
+            GroupBalanceReader.BusinessTotals claims = business ? balanceReader.businessTotals(groupId) : null;
             BusinessBalance businessBalance = business ? new BusinessBalance(
-                    businessParty(group, businessEntity(groupId).getId()), ledger.businessNet().setScale(2),
-                    ledger.liability().setScale(2), ledger.receivable().setScale(2), true) : null;
+                    businessParty(group, businessEntity(groupId).getId()),
+                    claims.receivable().subtract(claims.liability()).setScale(2),
+                    claims.liability().setScale(2), claims.receivable().setScale(2), true) : null;
             return new BalancesResponse(groupId, currency, FULL, decimal(totals[1]), ((Number) totals[0]).longValue(),
-                    PageResponse.of(page, m -> balance(m, people, paid, share, ledger.memberNet())),
+                    PageResponse.of(page, m -> balance(m, people, paid, share, net)),
                     group.getGroupType(), businessBalance);
         });
     }
@@ -1471,25 +1486,9 @@ public class GroupExpenseService {
                 net.getOrDefault(member.getId(), ZERO).setScale(2));
     }
 
-    private static Map<Long, BigDecimal> sums(List<Object[]> rows) {
-        Map<Long, BigDecimal> result = new HashMap<>();
-        for (Object[] row : rows) result.put((Long) row[0], decimal(row[1]));
-        return result;
-    }
-
     private static BigDecimal decimal(Object value) {
         BigDecimal number = value instanceof BigDecimal d ? d : new BigDecimal(value.toString());
         return number.setScale(2);
     }
 
-    private static <T> List<T> slice(List<T> all, Pageable pageable) {
-        long from = (long) pageable.getPageNumber() * pageable.getPageSize();
-        if (from >= all.size()) return List.of();
-        return all.subList((int) from, (int) Math.min(all.size(), from + pageable.getPageSize()));
-    }
-
-    private static <T> PageResponse<T> page(List<T> items, int total, Pageable pageable) {
-        int totalPages = (total + pageable.getPageSize() - 1) / pageable.getPageSize();
-        return new PageResponse<>(items, pageable.getPageNumber(), pageable.getPageSize(), total, totalPages);
-    }
 }

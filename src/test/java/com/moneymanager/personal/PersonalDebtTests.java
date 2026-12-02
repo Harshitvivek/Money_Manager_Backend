@@ -3,8 +3,11 @@ package com.moneymanager.personal;
 import static com.moneymanager.personal.PersonalOperationTests.OPERATIONS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
@@ -391,6 +394,48 @@ class PersonalDebtTests {
         mvc.perform(get("/api/v1/reports/account-statement").header("Authorization", bearer).param("accountId", String.valueOf(friend))
                 .param("fromDate", "2026-12-01").param("toDate", "2026-12-31")).andExpect(status().isConflict())
                 .andExpect(jsonPath("$.errorCode").value("CLIENT_UPGRADE_REQUIRED"));
+    }
+
+    @Test
+    void combinedDebtPagesRespectStatusOwnerAndStableOrdering() throws Exception {
+        long bank = account(bearer, "Bank", "MONEY", "BANK", "5000");
+        long friend = account(bearer, "Friend", "PERSON", null, "0");
+        long food = category(bearer, "Food", "EXPENSE");
+        long lend = transaction("lend-page", Map.of("type", "LEND", "amount", new BigDecimal("100"),
+                "transactionDate", "2026-11-30", "sourceAccountId", bank, "personAccountId", friend));
+        long borrow = transaction("borrow-page", Map.of("type", "BORROW", "amount", new BigDecimal("200"),
+                "transactionDate", "2026-11-30", "destinationAccountId", bank, "personAccountId", friend));
+        mvc.perform(post("/api/v1/repayments").header("Authorization", bearer).header("Idempotency-Key", "close-lend")
+                .contentType(MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(Map.of("originalTransactionId", lend,
+                        "amount", new BigDecimal("100"), "accountId", bank, "transactionDate", "2026-12-01"))))
+                .andExpect(status().isCreated());
+        JsonNode operation = data(create("page-direct", PersonalOperationTests.otherPaid("300.00", friend, food))
+                .andExpect(status().isCreated()));
+        String direct = operation.path("debts").get(0).path("debtRef").asText();
+
+        reset(debtEvents);
+        JsonNode first = data(mvc.perform(get(DEBTS).header("Authorization", bearer).param("size", "1")
+                .param("page", "0").param("status", "OPEN")).andExpect(status().isOk()));
+        assertThat(first.path("totalElements").longValue()).isEqualTo(2);
+        assertThat(first.path("items").get(0).path("debtRef").stringValue()).isEqualTo(direct);
+        assertThat(first.path("items").get(0).path("signedOutstanding").decimalValue()).isEqualByComparingTo("-300");
+        JsonNode last = data(mvc.perform(get(DEBTS).header("Authorization", bearer).param("size", "1")
+                .param("page", "1").param("status", "OPEN")).andExpect(status().isOk()));
+        assertThat(last.path("items").get(0).path("debtRef").stringValue()).isEqualTo("loan:" + borrow);
+        assertThat(last.path("items").get(0).path("signedOutstanding").decimalValue()).isEqualByComparingTo("-200");
+        mvc.perform(get(DEBTS).header("Authorization", bearer).param("size", "1").param("page", "2")
+                .param("status", "OPEN")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalElements").value(2)).andExpect(jsonPath("$.data.items.length()").value(0));
+        mvc.perform(get(DEBTS).header("Authorization", bearer).param("status", "SETTLED"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.totalElements").value(1))
+                .andExpect(jsonPath("$.data.items[0].debtRef").value("loan:" + lend))
+                .andExpect(jsonPath("$.data.items[0].direction").value("SETTLED"));
+        mvc.perform(get(DEBTS).header("Authorization", otherBearer).param("personAccountId", String.valueOf(friend)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.totalElements").value(0));
+        verify(debtEvents, never()).positionsForUser(anyLong());
+        jdbc.update("UPDATE financial_transactions SET person_account_id = NULL WHERE id = ?", borrow);
+        mvc.perform(get(DEBTS).header("Authorization", bearer).param("originKind", "LEGACY_LOAN"))
+                .andExpect(status().isInternalServerError());
     }
 
     @Test

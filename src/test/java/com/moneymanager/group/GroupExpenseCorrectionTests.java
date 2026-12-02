@@ -2,12 +2,17 @@ package com.moneymanager.group;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.moneymanager.group.service.GroupPositionChangeListener;
+import com.moneymanager.group.repository.GroupFinancialEventRepository;
 import com.moneymanager.group.service.GroupPositionChangeListener.PositionChange;
 import com.moneymanager.group.service.PendingSettlementProposalInvalidator;
 import com.moneymanager.group.service.PendingSettlementProposalInvalidator.PositionInvalidation;
@@ -42,6 +47,7 @@ import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
@@ -65,6 +71,7 @@ class GroupExpenseCorrectionTests {
     @Autowired private UserRepository users;
     @Autowired private PasswordEncoder passwords;
     @Autowired private JwtService jwt;
+    @MockitoSpyBean private GroupFinancialEventRepository eventRepository;
     @Autowired private List<GroupPositionChangeListener> positionListeners;
     @Autowired private SettlementProposalInvalidationListener settlementHook;
     @Autowired private PlatformTransactionManager transactions;
@@ -387,6 +394,20 @@ class GroupExpenseCorrectionTests {
         assertThat(decimals(history.path("items").get(1).path("version").path("allocations"), "amount"))
                 .containsExactly("200.00");
         assertThat(decimals(history.path("items").get(2).path("obligationChanges"), "amount")).containsExactly("100.00");
+        reset(eventRepository);
+        for (int page = 0; page < 4; page++) {
+            JsonNode revisionPage = data(mvc.perform(get(path(groupId, id) + "/revisions")
+                    .header("Authorization", carol.bearer()).param("size", "1").param("page", String.valueOf(page)))
+                    .andExpect(status().isOk()));
+            assertThat(revisionPage.path("totalElements").longValue()).isEqualTo(3);
+            assertThat(revisionPage.path("items").size()).isEqualTo(page < 3 ? 1 : 0);
+            if (page < 3) {
+                assertThat(revisionPage.path("items").get(0).path("revision").longValue()).isEqualTo(2L - page);
+                assertThat(revisionPage.path("items").get(0).path("obligationChanges"))
+                        .isEqualTo(history.path("items").get(page).path("obligationChanges"));
+            }
+        }
+        verify(eventRepository, never()).findByExpenseIdOrderByIdAsc(anyLong());
         mvc.perform(get(path(groupId, other) + "/revisions").header("Authorization", carol.bearer()))
                 .andExpect(status().isNotFound());
         mvc.perform(get(path(groupId, id) + "/revisions").header("Authorization", dave.bearer()))
@@ -396,6 +417,16 @@ class GroupExpenseCorrectionTests {
                 .path("members").path("items");
         assertThat(own.size()).isEqualTo(1);
         assertThat(own.get(0).path("netOutstanding").decimalValue()).isEqualByComparingTo("0.00");
+        mvc.perform(get(GROUPS + "/" + groupId + "/positions").header("Authorization", carol.bearer()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.totalElements").value(1))
+                .andExpect(jsonPath("$.data.items[0].amount").value(0));
+        mvc.perform(get(GROUPS + "/" + groupId + "/positions").header("Authorization", carol.bearer())
+                .param("outstandingOnly", "true")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalElements").value(0));
+        mvc.perform(get(GROUPS + "/" + groupId + "/balances").header("Authorization", carol.bearer())
+                .param("size", "1").param("page", "1")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.members.totalElements").value(1))
+                .andExpect(jsonPath("$.data.members.items.length()").value(0));
         assertThat(sum(balances(alice, groupId))).isEqualByComparingTo("0");
     }
 

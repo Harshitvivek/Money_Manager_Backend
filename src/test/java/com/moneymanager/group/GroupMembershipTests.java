@@ -302,6 +302,18 @@ class GroupMembershipTests {
         remove(alice, groupId, bobMembership).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.membership.status").value("REMOVED"))
                 .andExpect(jsonPath("$.data.membership.exitReason").value("ADMIN_DEACTIVATED"));
+        mvc.perform(get(GROUPS + "/" + groupId + "/members").header("Authorization", alice.bearer())
+                .param("search", "BoB").param("size", "1")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalElements").value(1))
+                .andExpect(jsonPath("$.data.items[0].status").value("REMOVED"));
+        mvc.perform(get(GROUPS + "/" + groupId + "/members").header("Authorization", alice.bearer())
+                .param("search", "bob").param("status", "ACTIVE")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalElements").value(0));
+        mvc.perform(get(GROUPS + "/" + groupId + "/members").header("Authorization", alice.bearer())
+                .param("search", "_")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalElements").value(0));
+        mvc.perform(get(GROUPS + "/" + groupId + "/members").header("Authorization", dave.bearer())
+                .param("search", "bob")).andExpect(status().isNotFound());
         send(post(LINKS + "/accept"), bob, null, Map.of("code", code)).andExpect(status().isConflict())
                 .andExpect(jsonPath("$.errorCode").value("READMISSION_INVITE_REQUIRED"));
 
@@ -495,6 +507,12 @@ class GroupMembershipTests {
                 .andExpect(jsonPath("$.data.totalElements").value(0));
         mvc.perform(get(GROUPS + "/" + groupId + "/categories").header("Authorization", bob.bearer()))
                 .andExpect(jsonPath("$.data.items[0].name").value("Groceries"));
+        mvc.perform(get(GROUPS + "/" + groupId + "/categories").header("Authorization", bob.bearer())
+                .param("search", "CERI").param("size", "1")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].id").value(categoryId));
+        mvc.perform(get(GROUPS + "/" + groupId + "/categories").header("Authorization", bob.bearer())
+                .param("search", "ceries").param("status", "ACTIVE")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalElements").value(0));
     }
 
     @Test

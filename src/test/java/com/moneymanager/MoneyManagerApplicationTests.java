@@ -42,7 +42,7 @@ class MoneyManagerApplicationTests {
             assertThat(connection.isValid(2)).isTrue();
             assertThat(connection.getMetaData().getDatabaseProductName()).isEqualTo("H2");
         }
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("18");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("21");
     }
 
     @Test

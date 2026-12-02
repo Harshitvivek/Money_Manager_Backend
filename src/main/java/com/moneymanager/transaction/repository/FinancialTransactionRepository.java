@@ -22,7 +22,7 @@ public interface FinancialTransactionRepository extends JpaRepository<FinancialT
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     Optional<FinancialTransaction> findLockedByIdAndUserId(Long id, Long userId);
 
-        /** One statement: posted income, posted EXPENSE and current own-expense components of personal operations. */
+        /** One statement keeps all current personal monthly components in the same database snapshot. */
         @Query("select (select sum(income.amount) from FinancialTransaction income where income.user.id = :userId "
             + "and income.status = com.moneymanager.transaction.entity.TransactionStatus.POSTED "
             + "and income.type = com.moneymanager.transaction.entity.TransactionType.INCOME "
@@ -35,7 +35,10 @@ public interface FinancialTransactionRepository extends JpaRepository<FinancialT
             + "where component.user.id = :userId "
             + "and operation.status = com.moneymanager.transaction.entity.TransactionStatus.POSTED "
             + "and component.revision = operation.revision "
-            + "and component.expenseDate >= :fromDate and component.expenseDate <= :toDate) "
+            + "and component.expenseDate >= :fromDate and component.expenseDate <= :toDate), "
+            + "(select sum(groupExpense.amount) from PersonalGroupProjectionExpense groupExpense "
+            + "where groupExpense.userId = :userId and groupExpense.amount > 0 "
+            + "and groupExpense.expenseDate >= :fromDate and groupExpense.expenseDate <= :toDate) "
             + "from User owner where owner.id = :userId")
         List<Object[]> dashboardMonthlyTotals(@Param("userId") Long userId, @Param("fromDate") LocalDate fromDate,
                                              @Param("toDate") LocalDate toDate);

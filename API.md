@@ -25,6 +25,11 @@ All endpoints use `{"success":true|false,...,"timestamp":"ISO-8601"}` envelopes 
 
 Registration OTP and forgot-password routes return `404` for valid requests unless `OTP_ENABLED=true`. Login still requires CSRF and a password in either mode.
 
+Logout-all, a successful password change and a successful password reset invalidate all existing access tokens and
+refresh sessions for that user. Ordinary logout revokes only the supplied refresh session; its access token remains
+valid until expiry. Access tokens issued before authentication-version support are rejected, but an unrevoked refresh
+session can obtain a new versioned token. Requests already authenticated before revocation may still be in flight.
+
 ## Profile
 - `GET /api/v1/users/me`
 - `PUT /api/v1/users/me`
@@ -107,7 +112,7 @@ Shared expenses, positions and balances are documented in [Group shared expenses
 `Group`: `{"id":1,"name":"Goa trip","description":null,"type":"SHARED_EXPENSES","currency":"INR","status":"ACTIVE"|"ARCHIVED","revision":0,"myMembership":Membership,"createdAt":"…","updatedAt":"…","archivedAt":null}`.
 
 ### Members and roles
-- `GET /api/v1/groups/{groupId}/members?status=ACTIVE|LEFT|REMOVED&page=&size=` — active members only (former members → `403`).
+- `GET /api/v1/groups/{groupId}/members?status=ACTIVE|LEFT|REMOVED&search=&page=&size=` — active callers only (former members → `403`). Omitting `status` includes all membership statuses; optional `search` matches username or display name case-insensitively (maximum 100 characters).
 - `POST /api/v1/groups/{groupId}/members/{membershipId}/role` — owner only; `{"expectedGroupRevision":n,"expectedMemberRevision":n,"role":"ADMIN"|"MEMBER"}`. The owner cannot change their own role (use transfer).
 - `POST /api/v1/groups/{groupId}/transfer-owner` — owner only; `{"expectedGroupRevision":n,"expectedMemberRevision":n,"newOwnerMembershipId":id}` (revision of the new owner). The previous owner becomes an active `ADMIN`. Every group has exactly one owner (the database rejects a second).
 - `POST /api/v1/groups/{groupId}/members/{membershipId}/remove` — `{"expectedGroupRevision":n,"expectedMemberRevision":n}`. The owner may remove any other member; an admin may remove ordinary members only (never the owner or another admin). The row becomes `REMOVED`, role `MEMBER`, and any pending invitation for that user is revoked. Removing yourself → `403` (owner: `409 OWNER_TRANSFER_REQUIRED`).
@@ -123,7 +128,7 @@ Role, transfer, remove and leave return `{"group":Group,"membership":Membership}
 `Activity`: `{"id":1,"type":"MEMBER_JOINED","actor":{"username":"…","displayName":…},"subjectMembershipId":10|null,"subject":{…}|null,"invitationId":null,"inviteLinkId":null,"categoryId":null,"previousRole":null,"newRole":"MEMBER","previousStatus":null,"newStatus":"ACTIVE","groupRevision":3,"createdAt":"…"}`. Types: `GROUP_CREATED`, `GROUP_UPDATED`, `GROUP_ARCHIVED`, `GROUP_RESTORED`, `MEMBER_JOINED`, `MEMBER_REJOINED`, `MEMBER_LEFT`, `MEMBER_REMOVED`, `ROLE_CHANGED`, `OWNERSHIP_TRANSFERRED`, `INVITATION_CREATED`, `INVITATION_ACCEPTED`, `INVITATION_DECLINED`, `INVITATION_REVOKED`, `INVITATION_EXPIRED`, `LINK_CREATED`, `LINK_REVOKED`, `CATEGORY_CREATED`, `CATEGORY_UPDATED`. The audit table is append-only.
 
 ### Group categories
-- `GET /api/v1/groups/{groupId}/categories?status=ACTIVE|INACTIVE&page=&size=` — active members.
+- `GET /api/v1/groups/{groupId}/categories?status=ACTIVE|INACTIVE&search=&page=&size=` — active callers; omitting `status` includes both statuses. Optional `search` matches the category name case-insensitively (maximum 100 characters).
 - `POST /api/v1/groups/{groupId}/categories` — owner/admin; `{"expectedGroupRevision":n,"name":"Food"}`; `201` `{"category":Category,"groupRevision":n}`. Names are unique per group after trimming, Unicode normalization and lowercasing → `409 GROUP_CATEGORY_NAME_TAKEN`.
 - `PATCH /api/v1/groups/{groupId}/categories/{categoryId}` — owner/admin; `{"expectedGroupRevision":n,"expectedRevision":n,"name"?:"…","status"?:"ACTIVE"|"INACTIVE"}`.
 
@@ -179,6 +184,41 @@ account, transaction, category or report. Corrections and reversals by the autho
   `404 GROUP_NOT_FOUND`; an expense ID from another group, or one a former member had no part in →
   `404 GROUP_EXPENSE_NOT_FOUND`.
 
+### Owner-private draft and compensation previews
+- `GET /api/v1/users/me/group-projections` returns one owner-private row per source kind and ID, including
+  its complete reconciliation-item revision history. State is resolved before optional `state` filtering,
+  counting and pagination; rows are ordered by the latest revision item's ID descending. `COMPENSATION`
+  rows remain distinct from their parent receipt. The opt-in `includeSourceLabels=true` adds `groupName`
+  and, when its source exists, `sourceLabel`; without it the original response shape remains unchanged.
+  Labels contain only group-visible information for the owner's entitled sources. Former members retain
+  their own entitled source rows.
+- `GET /api/v1/users/me/group-projections/settlements/{receiptId}/source` returns
+  `{"groupId":3,"settlementId":4}` for the authenticated receipt party's reconciliation item, including
+  former members. An unrelated or unknown receipt returns `404 GROUP_SETTLEMENT_NOT_FOUND`. This direct
+  lookup avoids scanning group settlement pages and exposes no private ledger details.
+  Deploy the backend before a frontend using this lookup; older frontends and pending writes remain compatible.
+- `POST /api/v1/users/me/group-projections/draft-expenses/{groupId}/preview` accepts the create body including
+  `myPersonalPosting`. It validates the current group, allocations and caller-owned private selections without
+  writing or reserving anything. It returns
+  `{"groupRevision":3,"expenseAmount":400.00,"moneyChange":-1000.00,"privateEffects":[{"accountId":9,"change":600.00}],"notices":["…"]}`.
+  The ordinary group expense preview does not validate or return the private posting. Both previews are non-binding.
+- `myPersonalPosting` has `moneyAccountId`, optional `expenseCategoryId`, and `partyMappings` (up to 50):
+  `[{"partyKind":"MEMBER","membershipId":11,"personAccountId":9}]`, or
+  `[{"partyKind":"BUSINESS","personAccountId":9}]` for a business. Shared positive own shares require an owned active
+  expense category; a business claim has zero personal expense and rejects a category. Existing business
+  receivable-only requests without `moneyAccountId` remain supported by creation; the new draft preview describes
+  account-linked requests. No name-based mapping occurs.
+- `POST /api/v1/users/me/group-projections/settlement-compensations/{compensationId}/preview` accepts the same
+  body as compensation acceptance: `{"expectedSourceRevision":1,"expectedProjectionRevision":0,
+  "expectedReceiptRevision":1,"moneyAccountId":8,"partyMappings":[{"partyKind":"MEMBER","membershipId":11,
+  "personAccountId":9}]}`. It returns `ProjectionPreview` with `sourceKind:"COMPENSATION"`, the compensation ID and
+  revision, `mode:"COMPENSATION"`, `expenseAmount`, `moneyChange`, `privateEffects`, and `notices`.
+  The caller must be a receipt party and have already imported that receipt; stale revisions and compensations
+  already incorporated into a late receipt import are rejected. The existing idempotent `/accept` endpoint uses the
+  same checks and never reapplies an incorporated compensation.
+- These endpoints and their effects are visible only to the authenticated owner. Group expense, activity and
+  settlement responses do not disclose the selected private accounts or categories.
+
 ### Create and preview
 - `POST /api/v1/groups/{groupId}/expenses` — active member; requires `Idempotency-Key`; `201` `GroupWriteAck`.
 - `POST /api/v1/groups/{groupId}/expenses/preview` — same body, no key; `200` `ExpensePreview`. Writes, reserves and
@@ -201,8 +241,9 @@ Body:
 - Rounding (EQUAL/PERCENT): every share is first rounded down to the paisa; the leftover paise go one each to the
   largest fractional remainders, ties by lowest membership ID. 100.00 / 3 → 33.34, 33.33, 33.33. 0.05 at
   33.3333 / 33.3333 / 33.3334 % → 0.02, 0.01, 0.02.
-- `payerMembershipId` → `400 VALIDATION_ERROR` (another member cannot be the payer). `myPersonalPosting` →
-  `409 FEATURE_DISABLED` (personal linking is not available; it is never silently ignored).
+- `payerMembershipId` → `400 VALIDATION_ERROR` (another member cannot be the payer). Optional `myPersonalPosting`
+  links only the author's private books when `groupPersonalProjection` is enabled; otherwise it returns
+  `409 FEATURE_DISABLED`. A requested private posting and the group expense commit atomically.
 - Errors: participant not in this group or guessed → `404 GROUP_MEMBER_NOT_FOUND`; participant left/removed →
   `409 MEMBER_INACTIVE`; category of another group → `404 GROUP_CATEGORY_NOT_FOUND`; inactive category →
   `409 CATEGORY_INACTIVE`; caller is a former member → `403 GROUP_PERMISSION_DENIED`; archived group →
@@ -276,7 +317,8 @@ Body (no `split`):
   author. Any other membership → `403 GROUP_PERMISSION_DENIED`.
 - Shape boundaries: `split` on a business group → `400 VALIDATION_ERROR` (`errors.split`); `split` together with
   `claimantMembershipId` → `400 VALIDATION_ERROR` (`errors.claimantMembershipId`); unknown fields (for example
-  `businessEntityId`) → `400 VALIDATION_ERROR`; `payerMembershipId` → `400`; `myPersonalPosting` → `409 FEATURE_DISABLED`.
+  `businessEntityId`) → `400 VALIDATION_ERROR`; `payerMembershipId` → `400`; `myPersonalPosting` requires the private
+  projection capability.
 - Owners and admins may claim too. Other errors as for shared expenses (former member → `403`, archived group →
   `409 GROUP_ARCHIVED`, stale revision → `409 REVISION_CONFLICT`, outsider → `404 GROUP_NOT_FOUND`).
 - Idempotency: fingerprint schema `group.business-expense.create.v1`; same key and equivalent body replays the stored
@@ -582,11 +624,37 @@ authored it. This feed is expense activity; use group settlement history for set
 - `POST /api/v1/transactions/{id}/reverse`
 - `GET /api/v1/transactions/recent`
 
-`POST`/`PUT` transactions reject `type=ON_BEHALF` and `type=DEBT_PAYMENT` (`400 INVALID_TRANSACTION_TYPE`);
-correcting or reversing an `ON_BEHALF` or `DEBT_PAYMENT` row through `/transactions/{id}` returns
+`POST`/`PUT` transactions accept only `EXPENSE`, `INCOME`, `LEND`, `BORROW` and `TRANSFER`.
+Server-managed types, including `ON_BEHALF`, `DEBT_PAYMENT`, `GROUP_EXPENSE` and `GROUP_SETTLEMENT`,
+are rejected with `400 INVALID_TRANSACTION_TYPE`; correcting or reversing these rows through `/transactions/{id}` returns
 `409 TRANSACTION_HAS_DEPENDENCIES` (or `409 TRANSACTION_ALREADY_REVERSED`), and repayments against them return
 `400 INVALID_REPAYMENT_TRANSACTION`. Use the personal-operation correction/reverse endpoints and the
-personal-debt payment endpoint instead.
+personal-debt payment or group-source/reconciliation endpoints instead.
+For compatibility, an exact idempotent retry of a previously committed generic group-type request returns its
+original stored response; new group-type writes are rejected and same-key payload mismatches still conflict.
+
+### Resolving an uncertain financial write
+
+`POST /api/v1/financial-write-recovery/resolve` requires authentication and the original `Idempotency-Key` header;
+it has no request body. It locks the current user using the same lock as financial writes.
+`{"outcome":"NOT_APPLIED"}` means no write was recorded and the server permanently fenced that key against
+later submission; a new operation must use a new key. Repeating resolution of that key returns the same outcome.
+`{"outcome":"RECORDED"}` means the key is occupied, not that the saved body matches it. Retry the original
+request with its original key and body to verify the fingerprint and recover its stored response; a different
+payload remains a conflict. A timeout, error or lock wait while resolving is inconclusive: keep the original request.
+Deploy this endpoint before a frontend using its recovery action. It uses the existing idempotency table and
+requires no migration.
+
+With `X-Financial-Contract: 2`, an owner-readable projected group transaction may include `groupSource`:
+`{"kind":"EXPENSE","groupId":1,"sourceId":21}` or
+`{"kind":"SETTLEMENT","groupId":1,"sourceId":7,"settlementId":5}`. For settlements `sourceId` is the
+receipt ID, and `settlementId` identifies the group settlement detail; compensation projections point to the
+original receipt and settlement. The field is omitted for legacy rows and if provenance is unavailable.
+Group source endpoints independently enforce membership and historical access.
+
+Personal monthly and expense-category reports and the dashboard include the current accepted private group-expense
+share once, using its accepted effective date and personal category. Group-only records, business claims without
+personal spend, settlements and reimbursements do not add personal expense.
 
 ## Capabilities
 - `GET /api/v1/capabilities` authenticated; returns
@@ -768,6 +836,20 @@ one). `/repayments/outstanding` still covers LEND/BORROW only; `/dashboard/outst
 - `GET /api/v1/reports/category-summary`
 - `GET /api/v1/reports/account-statement`
 - `GET /api/v1/reports/lending-borrowing`
+
+The paged account statement adds `entryKind` (`POST`, `CORRECTION_REVERSAL`, `CORRECTION_POST`, or
+`REVERSAL`) and `revision` to each item. Its `transactionDate` is the entry's effective date; `createdAt` is the
+entry's audit timestamp. Rows are ordered by effective date, original transaction creation time, then entry ID.
+Opening and closing balances cover the complete selected period; running balances include earlier pages.
+Older clients can ignore the added fields. The updated frontend accepts older responses without them, but cannot
+label correction entries until the backend is upgraded.
+For PERSON rows, the existing `personMovement` describes movement direction, not the resulting balance:
+`RECEIVABLE` means a positive movement (including a payable reduction) and `PAYABLE` means a negative movement
+(including a receivable reduction). `runningBalance` is the signed position after that movement.
+
+V20 recovers older ordinary entries from their version snapshots. Missing, malformed, or dateless snapshots are
+not guessed: those entry dates remain null, and the statement falls back to the transaction's current date.
+The migration logs the count requiring historical review.
 
 ## Authentication
 Send `Authorization: Bearer <access-token>` for authenticated endpoints. Refresh cookie operations require the `__Host-refresh` HttpOnly Secure SameSite=None cookie and CSRF token. Financial writes require `Idempotency-Key`.

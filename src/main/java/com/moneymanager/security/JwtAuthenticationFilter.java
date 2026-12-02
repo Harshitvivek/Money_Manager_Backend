@@ -43,9 +43,11 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 if (!header.startsWith("Bearer ") || header.length() > 4096) {
                     throw new IllegalArgumentException("Invalid bearer token");
                 }
-                Long userId = jwt.parseUserId(header.substring(7));
+                JwtService.AccessClaims claims = jwt.parseAccessToken(header.substring(7));
+                Long userId = claims.userId();
                 User user = users.findById(userId).orElseThrow(() -> new IllegalArgumentException("Invalid user"));
-                if ((otpEnabled && !user.isMobileVerified()) || !"ACTIVE".equals(user.getStatus())) {
+                if (claims.authenticationVersion() != user.getAuthenticationVersion()
+                        || (otpEnabled && !user.isMobileVerified()) || !"ACTIVE".equals(user.getStatus())) {
                     throw new IllegalArgumentException("Invalid user");
                 }
                 SecurityContextHolder.getContext().setAuthentication(

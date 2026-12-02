@@ -15,6 +15,11 @@ public interface GroupCategoryRepository extends JpaRepository<GroupCategory, Lo
 
     Page<GroupCategory> findByGroupIdAndStatus(Long groupId, String status, Pageable pageable);
 
+    Page<GroupCategory> findByGroupIdAndNameContainingIgnoreCase(Long groupId, String name, Pageable pageable);
+
+    Page<GroupCategory> findByGroupIdAndStatusAndNameContainingIgnoreCase(Long groupId, String status, String name,
+                                                                          Pageable pageable);
+
     Optional<GroupCategory> findByGroupIdAndNameKey(Long groupId, String nameKey);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)

@@ -95,6 +95,7 @@ public class DashboardService {
             if (row[0] != null) income = (BigDecimal) row[0];
             if (row[1] != null) expenses = (BigDecimal) row[1];
             if (row[2] != null) expenses = expenses.add((BigDecimal) row[2]);
+            if (row[3] != null) expenses = expenses.add((BigDecimal) row[3]);
         }
         return new MonthlySummary(period.getYear(), period.getMonthValue(), income, expenses);
     }
