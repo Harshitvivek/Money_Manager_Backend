@@ -5,6 +5,7 @@ import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mockingDetails;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -102,6 +103,18 @@ class GroupProjectionTests {
                 .containsEntry(aliceBob, new BigDecimal("600.00"));
         String aliceAck = acceptExpense(alice, expenseId, "alice-projection", aliceRequest);
         assertThat(acceptExpense(alice, expenseId, "alice-projection", aliceRequest)).isEqualTo(aliceAck);
+        JsonNode aliceItem = data(mvc.perform(get(PROJECTIONS + "/expenses/" + expenseId)
+                .header("Authorization", alice.bearer())).andExpect(status().isOk()));
+        JsonNode bobItem = data(mvc.perform(get(PROJECTIONS + "/expenses/" + expenseId)
+                .header("Authorization", bob.bearer())).andExpect(status().isOk()));
+        assertThat(aliceItem.path("state").stringValue()).isEqualTo("CURRENT");
+        assertThat(aliceItem.path("transactionIds").size()).isPositive();
+        assertThat(bobItem.path("state").stringValue()).isEqualTo("NOT_TRACKING");
+        assertThat(bobItem.path("transactionIds").size()).isZero();
+        Actor outsider = actor("outsider");
+        mvc.perform(get(PROJECTIONS + "/expenses/" + expenseId).header("Authorization", outsider.bearer()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data").hasJsonPath())
+                .andExpect(jsonPath("$.data").doesNotExist());
 
         Map<String, Object> bobRequest = projectionRequest(0, null, "PARTICIPANT_SHARE", bobFood, null,
                 List.of(memberMapping(aliceMembership, bobAlice)));
@@ -112,6 +125,9 @@ class GroupProjectionTests {
         assertThat(effects(bobPreview.path("privateEffects"))).containsEntry(bobAlice, new BigDecimal("-600.00"));
         String bobAck = acceptExpense(bob, expenseId, "bob-projection", bobRequest);
         assertThat(acceptExpense(bob, expenseId, "bob-projection", bobRequest)).isEqualTo(bobAck);
+        bobItem = data(mvc.perform(get(PROJECTIONS + "/expenses/" + expenseId)
+                .header("Authorization", bob.bearer())).andExpect(status().isOk()));
+        assertThat(bobItem.path("transactionIds").toString()).isNotEqualTo(aliceItem.path("transactionIds").toString());
 
         assertThat(balance(aliceMoney)).isEqualByComparingTo("1000.00");
         assertThat(balance(aliceBob)).isEqualByComparingTo("600.00");
@@ -536,6 +552,40 @@ class GroupProjectionTests {
         assertThat(balance(money)).isEqualByComparingTo("1100.00");
         assertThat(balance(person)).isEqualByComparingTo("600.00");
         assertPersonalReports(alice, month, food, "300.00", 1);
+        jdbc.update("UPDATE group_expense_revisions SET created_at=? WHERE group_id=?",
+                java.sql.Timestamp.from(java.time.Instant.parse("2026-01-01T00:00:00Z")), group);
+        jdbc.update("UPDATE group_settlement_transitions SET created_at=? WHERE group_id=?",
+                java.sql.Timestamp.from(java.time.Instant.parse("2026-01-01T00:00:00Z")), group);
+        JsonNode first = data(mvc.perform(get(GROUPS + "/" + group + "/financial-activity")
+                .param("size", "2").header("Authorization", alice.bearer())).andExpect(status().isOk()));
+        assertThat(first.path("items").size()).isEqualTo(2);
+        assertThat(first.path("items").get(0).path("status").stringValue()).isEqualTo("CONFIRMED");
+        JsonNode cursor = first.path("next");
+        JsonNode second = data(mvc.perform(get(GROUPS + "/" + group + "/financial-activity")
+                .param("size", "2").param("beforeTime", cursor.path("time").stringValue())
+                .param("beforeSource", cursor.path("source").asText()).param("beforeId", cursor.path("id").asText())
+                .header("Authorization", alice.bearer())).andExpect(status().isOk()));
+        assertThat(second.path("items").size()).isEqualTo(2);
+        assertThat(second.path("items").get(0).path("kind").stringValue()).isEqualTo("CORRECTED");
+        assertThat(second.path("items").get(1).path("kind").stringValue()).isEqualTo("CREATED");
+        assertThat(second.path("next").isNull()).isTrue();
+        mvc.perform(get(GROUPS + "/" + group + "/financial-activity").param("beforeSource", "1")
+                .header("Authorization", alice.bearer())).andExpect(status().isBadRequest());
+        JsonNode ownBalance = data(mvc.perform(get(GROUPS + "/" + group + "/balances/mine")
+                .header("Authorization", alice.bearer())).andExpect(status().isOk()));
+        assertThat(ownBalance.path("netOutstanding").decimalValue()).isEqualByComparingTo("600.00");
+        Actor outsider = actor("charlie");
+        mvc.perform(get(GROUPS + "/" + group + "/financial-activity")
+                .header("Authorization", outsider.bearer())).andExpect(status().isNotFound());
+        long memberRevision = jdbc.queryForObject("SELECT revision FROM group_memberships WHERE id=?", Long.class, b);
+        send(post(GROUPS + "/" + group + "/members/" + b + "/remove"), alice, null,
+                Map.of("expectedGroupRevision", groupRevision(group), "expectedMemberRevision", memberRevision))
+                .andExpect(status().isOk());
+        JsonNode former = data(mvc.perform(get(GROUPS + "/" + group + "/financial-activity")
+                .header("Authorization", bob.bearer())).andExpect(status().isOk()));
+        assertThat(former.path("items").size()).isEqualTo(4);
+        assertThat(former.path("items").get(2).path("amount").isNull()).isTrue();
+        assertThat(former.path("items").get(2).path("myShare").decimalValue()).isEqualByComparingTo("700.00");
     }
 
     @Test

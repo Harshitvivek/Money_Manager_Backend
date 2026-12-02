@@ -1039,21 +1039,35 @@ public class GroupExpenseService {
                 filter = me.getId();
             }
             Page<GroupBalanceReader.Position> page = balanceReader.positions(groupId, filter, outstandingOnly, pageable);
-            Directory directory = directory(page.getContent().stream()
-                    .flatMap(p -> Stream.of(p.lower(), p.higher(), p.employee()))
-                    .filter(java.util.Objects::nonNull).toList());
-            List<PositionResponse> items = page.getContent().stream().map(p -> {
-                boolean claim = GroupPosition.BUSINESS_CLAIM.equals(p.kind());
-                PositionParty first = claim ? businessParty(caller.group(), p.business()) : directory.party(p.lower());
-                PositionParty second = directory.party(claim ? p.employee() : p.higher());
-                BigDecimal balance = p.signed().setScale(2);
-                PositionParty debtor = balance.signum() > 0 ? first : balance.signum() < 0 ? second : null;
-                PositionParty creditor = balance.signum() > 0 ? second : balance.signum() < 0 ? first : null;
-                return new PositionResponse(p.id(), p.kind(), p.revision(), List.of(first, second), debtor,
-                        creditor, balance.abs());
-            }).toList();
-            return PageResponse.of(page, items);
+            return PageResponse.of(page, positionResponses(caller.group(), page.getContent()));
         });
+    }
+
+    public PositionResponse position(Long userId, Long groupId, Long positionId) {
+        return access.read(() -> {
+            Access caller = access.access(groupId, userId);
+            Long filter = caller.membership().isActive() ? null : caller.membership().getId();
+            var page = balanceReader.positions(groupId, filter, false, PageRequest.of(0, 1), positionId);
+            if (page.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND, ErrorCode.GROUP_POSITION_NOT_FOUND,
+                    "This balance was not found");
+            return positionResponses(caller.group(), page.getContent()).getFirst();
+        });
+    }
+
+    private List<PositionResponse> positionResponses(ExpenseGroup group, List<GroupBalanceReader.Position> positions) {
+        Directory directory = directory(positions.stream()
+                .flatMap(p -> Stream.of(p.lower(), p.higher(), p.employee()))
+                .filter(java.util.Objects::nonNull).toList());
+        return positions.stream().map(p -> {
+            boolean claim = GroupPosition.BUSINESS_CLAIM.equals(p.kind());
+            PositionParty first = claim ? businessParty(group, p.business()) : directory.party(p.lower());
+            PositionParty second = directory.party(claim ? p.employee() : p.higher());
+            BigDecimal balance = p.signed().setScale(2);
+            PositionParty debtor = balance.signum() > 0 ? first : balance.signum() < 0 ? second : null;
+            PositionParty creditor = balance.signum() > 0 ? second : balance.signum() < 0 ? first : null;
+            return new PositionResponse(p.id(), p.kind(), p.revision(), List.of(first, second), debtor,
+                    creditor, balance.abs());
+        }).toList();
     }
 
     /**

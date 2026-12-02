@@ -59,6 +59,12 @@ public class GroupProjectionController {
         return ApiResponse.success(projections.settlementSource(userId, receiptId));
     }
 
+    @GetMapping("/expenses/{expenseId}")
+    public ApiResponse<com.moneymanager.group.dto.GroupProjectionDtos.ProjectionItem> expenseItem(
+            @AuthenticationPrincipal Long userId, @PathVariable Long expenseId) {
+        return ApiResponse.success(projections.expenseItem(userId, expenseId));
+    }
+
     @PostMapping("/expenses/{expenseId}/preview")
     public ApiResponse<ProjectionPreview> previewExpense(@AuthenticationPrincipal Long userId,
             @PathVariable Long expenseId, @RequestBody(required = false) String body) {

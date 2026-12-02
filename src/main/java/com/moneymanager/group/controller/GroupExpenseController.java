@@ -129,6 +129,12 @@ public class GroupExpenseController {
                 page(page, size)));
     }
 
+    @GetMapping("/positions/{positionId}")
+    public ApiResponse<PositionResponse> position(@AuthenticationPrincipal Long userId,
+            @PathVariable Long groupId, @PathVariable Long positionId) {
+        return ApiResponse.success(expenses.position(user(userId), groupId, positionId));
+    }
+
     @GetMapping("/balances")
     public ApiResponse<BalancesResponse> balances(@AuthenticationPrincipal Long userId, @PathVariable Long groupId,
             @RequestParam(required = false) Integer page, @RequestParam(required = false) Integer size) {

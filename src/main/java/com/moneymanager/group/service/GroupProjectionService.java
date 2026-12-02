@@ -163,13 +163,26 @@ public class GroupProjectionService {
 
     @Transactional(readOnly = true)
     public ProjectionPage list(Long userId, Long groupId, String state, int page, int size, boolean includeSourceLabels) {
+        return list(userId, groupId, state, page, size, includeSourceLabels, null);
+    }
+
+    @Transactional(readOnly = true)
+    public ProjectionItem expenseItem(Long userId, Long expenseId) {
+        if (expenseId == null || expenseId < 1) throw bad("expenseId", "Invalid expense");
+        ProjectionPage page = list(userId, null, null, 0, 1, false, expenseId);
+        return page.items().isEmpty() ? null : page.items().getFirst();
+    }
+
+    private ProjectionPage list(Long userId, Long groupId, String state, int page, int size,
+                                boolean includeSourceLabels, Long expenseId) {
         requireUser(userId);
         if (page < 0 || size < 1 || size > 100)
             throw bad("page", "Page must be non-negative and size must be from 1 to 100");
         if (state != null && !Set.of("NOT_TRACKING", "CURRENT", "REVIEW_REQUIRED", "AWAITING_ACCOUNT").contains(state))
             throw bad("state", "Invalid reconciliation state");
         if (groupId != null) access.access(groupId, userId);
-        String sourceFilter = "i.user_id = ?" + (groupId == null ? "" : " AND i.group_id = ?");
+        String sourceFilter = "i.user_id = ?" + (groupId == null ? "" : " AND i.group_id = ?")
+                + (expenseId == null ? "" : " AND i.source_kind = 'EXPENSE' AND i.source_id = ?");
         String resolved = """
                 WITH ranked AS (
                   SELECT i.*, ROW_NUMBER() OVER (
@@ -212,6 +225,7 @@ public class GroupProjectionService {
         List<Object> args = new ArrayList<>();
         args.add(userId);
         if (groupId != null) args.add(groupId);
+        if (expenseId != null) args.add(expenseId);
         if (state != null) args.add(state);
         Long total = jdbc.queryForObject(resolved + "SELECT COUNT(*) FROM resolved" + filter, Long.class, args.toArray());
         args.add(size);

@@ -29,6 +29,10 @@ public class GroupBalanceReader {
     public record BusinessTotals(BigDecimal liability, BigDecimal receivable) {}
 
     public Page<Position> positions(Long groupId, Long memberId, boolean outstandingOnly, Pageable pageable) {
+        return positions(groupId, memberId, outstandingOnly, pageable, null);
+    }
+
+    public Page<Position> positions(Long groupId, Long memberId, boolean outstandingOnly, Pageable pageable, Long positionId) {
         MapSqlParameterSource params = new MapSqlParameterSource("groupId", groupId)
                 .addValue("limit", pageable.getPageSize()).addValue("offset", pageable.getOffset());
         String memberFilter = "";
@@ -36,6 +40,10 @@ public class GroupBalanceReader {
             params.addValue("memberId", memberId);
             memberFilter = " and (p.lower_membership_id = :memberId or p.higher_membership_id = :memberId"
                     + " or p.employee_membership_id = :memberId)";
+        }
+        if (positionId != null) {
+            params.addValue("positionId", positionId);
+            memberFilter += " and p.id = :positionId";
         }
         String grouped = """
                 select p.id, p.kind, p.revision, p.lower_membership_id, p.higher_membership_id,

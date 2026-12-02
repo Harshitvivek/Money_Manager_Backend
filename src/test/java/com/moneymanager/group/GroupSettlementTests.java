@@ -76,6 +76,82 @@ class GroupSettlementTests {
     // ---------------------------------------------------------------- shared
 
     @Test
+    void workspaceShowsConfirmedPairBalanceAndOnlyTheCounterpartsDecisions() throws Exception {
+        long group = createGroup(alice, "Trip", "SHARED_EXPENSES");
+        long a = myMembership(alice, group);
+        String code = createLink(alice, group);
+        long b = join(bob, code);
+        long c = join(carol, code);
+        createShared(bob, group, "900", a, b);
+        JsonNode pair = position(alice, group, a, b);
+        long positionId = pair.path("positionId").longValue();
+        long pending = data(propose(alice, "workspace-p", group, shared(pair, a, b, "200"))
+                .andExpect(status().isCreated())).path("resourceId").longValue();
+        for (Actor viewer : List.of(alice, bob)) {
+            mvc.perform(get(GROUPS + "/" + group + "/positions/" + positionId).header("Authorization", viewer.bearer()))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.amount").value(450.0));
+        }
+        mvc.perform(get(GROUPS + "/" + group + "/payment-decisions").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.totalElements").value(0));
+        mvc.perform(get(GROUPS + "/" + group + "/payment-decisions").header("Authorization", bob.bearer()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.totalElements").value(1))
+                .andExpect(jsonPath("$.data.items[0].settlementId").value(pending));
+        mvc.perform(get(GROUPS + "/" + group + "/payment-decisions").header("Authorization", carol.bearer()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.totalElements").value(0));
+        respond(bob, "workspace-confirm", group, pending, "confirm", 0, pair).andExpect(status().isOk());
+        for (Actor viewer : List.of(alice, bob)) {
+            mvc.perform(get(GROUPS + "/" + group + "/positions/" + positionId).header("Authorization", viewer.bearer()))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.amount").value(250.0));
+        }
+        mvc.perform(get(GROUPS + "/" + group + "/positions/" + positionId + "/activity?size=1")
+                .header("Authorization", alice.bearer())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalElements").value(2))
+                .andExpect(jsonPath("$.data.items[0].type").value("SETTLEMENT"))
+                .andExpect(jsonPath("$.data.items[0].settlementId").value(pending));
+        mvc.perform(get(GROUPS + "/" + group + "/positions/" + positionId + "/activity?page=1&size=1")
+                .header("Authorization", alice.bearer())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].type").value("EXPENSE_SHARE"));
+        long correction = data(compensate(alice, "workspace-comp", group, pending, 0, "50")
+                .andExpect(status().isCreated())).path("resourceId").longValue();
+        mvc.perform(get(GROUPS + "/" + group + "/payment-decisions").header("Authorization", bob.bearer()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].kind").value("COMPENSATION"))
+                .andExpect(jsonPath("$.data.items[0].id").value(correction));
+        compensationRespond(bob, "workspace-reject", group, correction, "reject", 0, 0).andExpect(status().isOk());
+        mvc.perform(get(GROUPS + "/" + group + "/payment-decisions").header("Authorization", bob.bearer()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.totalElements").value(0));
+        assertThat(position(alice, group, a, b).path("amount").decimalValue()).isEqualByComparingTo("250");
+        long acceptedCorrection = data(compensate(alice, "workspace-comp-accepted", group, pending, 0, "50")
+                .andExpect(status().isCreated())).path("resourceId").longValue();
+        compensationRespond(bob, "workspace-comp-confirm", group, acceptedCorrection, "confirm", 0, 0).andExpect(status().isOk());
+        mvc.perform(get(GROUPS + "/" + group + "/positions/" + positionId + "/activity?size=1")
+                .header("Authorization", alice.bearer())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].type").value("COMPENSATION"))
+                .andExpect(jsonPath("$.data.items[0].settlementId").value(pending));
+        assertThat(position(alice, group, a, b).path("amount").decimalValue()).isEqualByComparingTo("300");
+        send(post(GROUPS + "/" + group + "/members/" + b + "/remove"), alice, null, Map.of(
+                "expectedGroupRevision", groupRevision(group), "expectedMemberRevision", memberRevision(b)))
+                .andExpect(status().isOk());
+        mvc.perform(get(GROUPS + "/" + group + "/positions/" + positionId + "/activity")
+                .header("Authorization", bob.bearer())).andExpect(status().isOk());
+        JsonNode formerBalance = position(bob, group, b, a);
+        long formerProposal = data(propose(alice, "workspace-former", group, shared(formerBalance, a, b, "100"))
+                .andExpect(status().isCreated())).path("resourceId").longValue();
+        mvc.perform(get(GROUPS + "/" + group + "/payment-decisions?size=1").header("Authorization", bob.bearer()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.totalElements").value(1))
+                .andExpect(jsonPath("$.data.items[0].settlementId").value(formerProposal));
+        respond(bob, "workspace-former-confirm", group, formerProposal, "confirm", 0, formerBalance).andExpect(status().isOk());
+        assertThat(position(bob, group, b, a).path("amount").decimalValue()).isEqualByComparingTo("200");
+        mvc.perform(get(GROUPS + "/" + group + "/payment-decisions").header("Authorization", dave.bearer()))
+                .andExpect(status().isNotFound());
+        createShared(carol, group, "100", a, c);
+        long other = position(alice, group, a, c).path("positionId").longValue();
+        mvc.perform(get(GROUPS + "/" + group + "/positions/" + other + "/activity")
+                .header("Authorization", bob.bearer())).andExpect(status().isNotFound());
+        mvc.perform(get(GROUPS + "/" + group + "/positions/" + other)
+                .header("Authorization", bob.bearer())).andExpect(status().isNotFound());
+    }
+
+    @Test
     void eitherSharedPartyProposesOnlyTheCounterpartConfirmsAndBalancesMoveOnce() throws Exception {
         long groupId = createGroup(alice, "Trip", "SHARED_EXPENSES");
         String code = createLink(alice, groupId);
@@ -369,6 +445,12 @@ class GroupSettlementTests {
         // Employee proposes; only an owner/admin other than the employee responds for the business.
         long s1 = data(propose(bob, "p1", groupId, business(claim, b, "BUSINESS_TO_EMPLOYEE", "400"))
                 .andExpect(status().isCreated())).path("resourceId").longValue();
+        mvc.perform(get(GROUPS + "/" + groupId + "/payment-decisions").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.totalElements").value(1));
+        mvc.perform(get(GROUPS + "/" + groupId + "/payment-decisions").header("Authorization", bob.bearer()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.totalElements").value(0));
+        mvc.perform(get(GROUPS + "/" + groupId + "/payment-decisions").header("Authorization", carol.bearer()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.totalElements").value(0));
         assertThat(settlement(alice, groupId, s1).path("proposer").path("representedParty").stringValue())
                 .isEqualTo("MEMBER");
         assertThat(settlement(alice, groupId, s1).path("debtor").path("kind").stringValue()).isEqualTo("BUSINESS");

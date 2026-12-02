@@ -671,6 +671,8 @@ class GroupExpenseTests {
                 .containsExactly(febFood);
         assertThat(ids(page(get(url).param("authorMembershipId", String.valueOf(b))).path("items"), "id"))
                 .containsExactly(febBob);
+        assertThat(ids(page(get(url).param("searchTerm", "dinner").param("authorMembershipId", String.valueOf(a))
+                .param("toDate", "2026-01-31")).path("items"), "id")).containsExactly(jan);
         assertThat(ids(page(get(url).param("participantMembershipId", String.valueOf(a))).path("items"), "id"))
                 .containsExactly(febBob, jan);
         assertThat(page(get(url).param("status", "REVERSED")).path("totalElements").longValue()).isZero();

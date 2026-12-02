@@ -91,6 +91,15 @@ class GroupBusinessExpenseTests {
         JsonNode ack = data(created);
         assertThat(ack.path("resourceType").stringValue()).isEqualTo("GROUP_EXPENSE");
         long id = ack.path("resourceId").longValue();
+        JsonNode workspace = data(mvc.perform(get(GROUPS + "/" + groupId + "/financial-activity")
+                .header("Authorization", bob.bearer())).andExpect(status().isOk()));
+        assertThat(workspace.path("items").size()).isEqualTo(1);
+        assertThat(workspace.path("items").get(0).path("expenseKind").stringValue()).isEqualTo("BUSINESS");
+        assertThat(workspace.path("items").get(0).path("amount").decimalValue()).isEqualByComparingTo("1000.00");
+        assertThat(workspace.path("items").get(0).path("myShare").isNull()).isTrue();
+        JsonNode ownBalance = data(mvc.perform(get(GROUPS + "/" + groupId + "/balances/mine")
+                .header("Authorization", bob.bearer())).andExpect(status().isOk()));
+        assertThat(ownBalance.path("netOutstanding").decimalValue()).isEqualByComparingTo("1000.00");
 
         JsonNode expense = data(mvc.perform(get(GROUPS + "/" + groupId + "/expenses/" + id)
                 .header("Authorization", carol.bearer())).andExpect(status().isOk()));

@@ -125,6 +125,11 @@ Role, transfer, remove and leave return `{"group":Group,"membership":Membership}
 ### Activity
 - `GET /api/v1/groups/{groupId}/activity?page=&size=` — newest first. Owner/admins see every event; active members see all except invitation and link events; former members see only events whose subject is their own membership.
 
+### Group workspace financial activity
+- `GET /api/v1/groups/{groupId}/financial-activity?size=20&beforeTime=&beforeSource=&beforeId=` — authenticated current or former group member. `size` is 1–100. The first request omits all cursor fields; subsequent requests supply all three fields from the preceding response's `next` object. `data` is `{"items":[{"id":1,"source":1,"resourceId":1,"kind":"CREATED","expenseKind":"SHARED","status":"POSTED","description":"Dinner","username":"alice","displayName":null,"amount":100.00,"myShare":40.00,"createdAt":"…"}],"next":{"time":"…","source":1,"id":1}|null}`. Source 1 is an immutable expense revision (`CREATED`, `CORRECTED`, or `REVERSED`); source 2 is a settlement transition (`kind` is `SETTLEMENT`, `expenseKind` is null, and `status` is the transition's state). `id` is unique within its source and `resourceId` identifies the expense or settlement. `amount`, `myShare`, actor fields, and settlement description may be null. Sort is descending timestamp, source, then ID. Former members see only expenses they authored or participated in at any revision, with the amount redacted for non-authors and only their own share; settlement visibility matches the settlement list. No private account selections are returned.
+- `GET /api/v1/groups/{groupId}/balances/mine` — current or former member; returns `{"netOutstanding":0.00}` for their own group balance. Positive means owed to the caller, negative means owed by the caller. It does not expose personal accounts.
+- `GET /api/v1/groups/{groupId}/payment-decisions?page=&size=` — current or former member; a page of pending payment and compensation requests the caller may respond to, ordered by creation time descending, then kind and ID. `items` contain `{"id":1,"kind":"SETTLEMENT"|"COMPENSATION","settlementId":1,"positionId":2,"amount":200.00,"createdAt":"…"}`. The settlement detail contains the current revisions and actions; this read does not confirm anything. Business decisions are limited to the employee or a different active owner/admin acting for the business.
+
 `Activity`: `{"id":1,"type":"MEMBER_JOINED","actor":{"username":"…","displayName":…},"subjectMembershipId":10|null,"subject":{…}|null,"invitationId":null,"inviteLinkId":null,"categoryId":null,"previousRole":null,"newRole":"MEMBER","previousStatus":null,"newStatus":"ACTIVE","groupRevision":3,"createdAt":"…"}`. Types: `GROUP_CREATED`, `GROUP_UPDATED`, `GROUP_ARCHIVED`, `GROUP_RESTORED`, `MEMBER_JOINED`, `MEMBER_REJOINED`, `MEMBER_LEFT`, `MEMBER_REMOVED`, `ROLE_CHANGED`, `OWNERSHIP_TRANSFERRED`, `INVITATION_CREATED`, `INVITATION_ACCEPTED`, `INVITATION_DECLINED`, `INVITATION_REVOKED`, `INVITATION_EXPIRED`, `LINK_CREATED`, `LINK_REVOKED`, `CATEGORY_CREATED`, `CATEGORY_UPDATED`. The audit table is append-only.
 
 ### Group categories
@@ -192,6 +197,8 @@ account, transaction, category or report. Corrections and reversals by the autho
   and, when its source exists, `sourceLabel`; without it the original response shape remains unchanged.
   Labels contain only group-visible information for the owner's entitled sources. Former members retain
   their own entitled source rows.
+- `GET /api/v1/users/me/group-projections/expenses/{expenseId}` returns that owner's expense reconciliation row
+  in the same shape, or `null` when the caller has no row. It never returns another member's private transactions.
 - `GET /api/v1/users/me/group-projections/settlements/{receiptId}/source` returns
   `{"groupId":3,"settlementId":4}` for the authenticated receipt party's reconciliation item, including
   former members. An unrelated or unknown receipt returns `404 GROUP_SETTLEMENT_NOT_FOUND`. This direct
@@ -282,6 +289,8 @@ Body:
   (the last three fields were appended in Chunk 11 and are only set on a `BUSINESS` party); a pair netted to zero has
   null debtor/creditor and amount `0.00`. Former members see only their own pairs (another `membershipId` → `403`);
   a membership of another group → `404 GROUP_MEMBER_NOT_FOUND`.
+- `GET /api/v1/groups/{groupId}/positions/{positionId}` — one `PositionResponse` as above, including settled positions. Active members can read group positions; former members can read only their own, otherwise `404 GROUP_POSITION_NOT_FOUND`.
+- `GET /api/v1/groups/{groupId}/positions/{positionId}/activity?page=&size=` — the same position visibility rules. A page of immutable contributing events ordered by descending event ID: `{"id":1,"type":"EXPENSE_SHARE"|"BUSINESS_CLAIM"|"SHARE_ADJUSTMENT"|"CLAIM_ADJUSTMENT"|"SETTLEMENT"|"COMPENSATION","expenseId":1|null,"expenseRevision":0|null,"settlementId":1|null,"debtorMembershipId":10|null,"creditorMembershipId":11|null,"amount":450.00,"createdAt":"…"}`. A null party ID denotes the business; an expense or settlement ID links to the authorized source. These are directed ledger events, not a second balance or a record of pending proposals.
 - `GET /api/v1/groups/{groupId}/balances?page=&size=` —
   `{"groupId":1,"currency":"INR","visibility":"FULL","totalExpense":160.00,"expenseCount":2,"members":Page<MemberBalance>,"groupType":"SHARED_EXPENSES","business":null}`
   with `MemberBalance` `{"membershipId":10,"member":{…},"status":"ACTIVE"|"LEFT"|"REMOVED","lifetimePaid":100.00,"lifetimeShare":83.34,"netOutstanding":16.66}`.
