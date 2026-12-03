@@ -153,6 +153,10 @@ const saveDebt = 'const debt = result.data.debts[0]; pm.environment.set("paidDeb
 add('Read debt reference of the operation', 'GET', 'personal-expense-operations/{{paidOperationId}}', { check: saveDebt });
 add('Open personal debts for contact', 'GET', 'personal-debts?status=OPEN&personAccountId={{personId}}',
   { check: 'pm.expect(result.data.items.map(item => item.debtRef)).to.include(pm.environment.get("paidDebtRef"));' });
+add('Read debt summary without history', 'GET', 'personal-debts/{{paidDebtRef}}/summary',
+{ check: 'pm.expect(result.data.debtRef).to.equal(pm.environment.get("paidDebtRef"));' });
+add('Read first page of debt history', 'GET', 'personal-debts/{{paidDebtRef}}/history?page=0&size=1',
+{ check: 'pm.expect(result.data.items).to.have.length(1); pm.expect(result.data.items[0].eventKind).to.equal("ORIGIN");' });
 const debtPayment = (amount) => ({ expectedRevision: '#paidDebtRevision', amount, moneyAccountId: '#bankId', transactionDate: ref('date') });
 const savePayment = 'pm.environment.set("paidDebtRevision", result.data.debt.revision);';
 add('Contact repays 20 of 60', 'POST', 'personal-debts/{{paidDebtRef}}/payments', { status: 201, key: 'debtPay20', body: debtPayment(20),

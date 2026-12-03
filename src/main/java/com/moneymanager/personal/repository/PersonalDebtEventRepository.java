@@ -4,6 +4,8 @@ import com.moneymanager.personal.entity.PersonalDebtEvent;
 import java.math.BigDecimal;
 import java.util.Collection;
 import java.util.List;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -36,4 +38,11 @@ public interface PersonalDebtEventRepository extends JpaRepository<PersonalDebtE
     @Query("select event from PersonalDebtEvent event join fetch event.transaction "
             + "where event.user.id = :userId and event.origin.id = :originId order by event.positionRevision")
     List<PersonalDebtEvent> findForOrigin(@Param("userId") Long userId, @Param("originId") Long originId);
+
+    @Query(value = "select event from PersonalDebtEvent event join fetch event.transaction "
+            + "where event.user.id = :userId and event.origin.id = :originId order by event.positionRevision, event.id",
+            countQuery = "select count(event) from PersonalDebtEvent event "
+                    + "where event.user.id = :userId and event.origin.id = :originId")
+    Page<PersonalDebtEvent> findPageForOrigin(@Param("userId") Long userId, @Param("originId") Long originId,
+                                             Pageable pageable);
 }

@@ -170,7 +170,8 @@ public class GroupService {
             Map<Long, ExpenseGroup> byId = groups.findAllById(page.getContent().stream()
                     .map(GroupMembership::getGroupId).toList()).stream()
                     .collect(Collectors.toMap(ExpenseGroup::getId, Function.identity()));
-            return PageResponse.of(page, m -> views.group(byId.get(m.getGroupId()), m));
+            var people = views.people(page.getContent().stream().map(GroupMembership::getUserId).toList());
+            return PageResponse.of(page, m -> views.group(byId.get(m.getGroupId()), m, people));
         });
     }
 

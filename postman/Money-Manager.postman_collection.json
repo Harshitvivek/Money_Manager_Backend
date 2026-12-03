@@ -4473,6 +4473,120 @@
           ]
         },
         {
+          "name": "Read debt summary without history",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/personal-debts/{{paidDebtRef}}/summary",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "personal-debts",
+                "{{paidDebtRef}}",
+                "summary"
+              ]
+            },
+            "header": [
+              {
+                "key": "X-Financial-Contract",
+                "value": "2"
+              }
+            ],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Read debt summary without history\", function () {",
+                  "  pm.response.to.have.status(200);",
+                  "  const result = pm.response.json();",
+                  "  pm.expect(result.success).to.equal(true);",
+                  "  pm.expect(result.timestamp).to.be.a(\"string\");",
+                  "  pm.expect(result.data.debtRef).to.equal(pm.environment.get(\"paidDebtRef\"));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Read first page of debt history",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/personal-debts/{{paidDebtRef}}/history?page=0&size=1",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "personal-debts",
+                "{{paidDebtRef}}",
+                "history"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "0"
+                },
+                {
+                  "key": "size",
+                  "value": "1"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "X-Financial-Contract",
+                "value": "2"
+              }
+            ],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Read first page of debt history\", function () {",
+                  "  pm.response.to.have.status(200);",
+                  "  const result = pm.response.json();",
+                  "  pm.expect(result.success).to.equal(true);",
+                  "  pm.expect(result.timestamp).to.be.a(\"string\");",
+                  "  pm.expect(result.data.items).to.have.length(1); pm.expect(result.data.items[0].eventKind).to.equal(\"ORIGIN\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "Contact repays 20 of 60",
           "request": {
             "method": "POST",

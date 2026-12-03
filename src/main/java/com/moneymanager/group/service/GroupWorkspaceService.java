@@ -9,6 +9,7 @@ import com.moneymanager.group.repository.GroupWorkspaceReader.Decision;
 import com.moneymanager.group.repository.GroupWorkspaceReader.PositionEvent;
 import com.moneymanager.group.repository.GroupPositionRepository;
 import com.moneymanager.group.dto.GroupDtos.PageResponse;
+import com.moneymanager.group.dto.GroupDtos.GroupResponse;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
@@ -22,18 +23,31 @@ public class GroupWorkspaceService {
     private final GroupWorkspaceReader reader;
     private final GroupBalanceReader balances;
     private final GroupPositionRepository positions;
+    private final GroupService groups;
 
     public GroupWorkspaceService(GroupAccess access, GroupWorkspaceReader reader, GroupBalanceReader balances,
-                                 GroupPositionRepository positions) {
+                                 GroupPositionRepository positions, GroupService groups) {
         this.access = access;
         this.reader = reader;
         this.balances = balances;
         this.positions = positions;
+        this.groups = groups;
     }
 
     public record Cursor(Instant time, int source, long id) {}
     public record Activity(List<Event> items, Cursor next) {}
     public record MyBalance(BigDecimal netOutstanding) {}
+    public record OverviewItem(GroupResponse group, BigDecimal netOutstanding, GroupWorkspaceReader.LatestActivity latestActivity) {}
+
+    public PageResponse<OverviewItem> overview(long userId, Pageable page) {
+        var result = groups.list(userId, page);
+        var amounts = balances.netForMemberships(result.items().stream().map(GroupResponse::id).toList(),
+                result.items().stream().map(g -> g.myMembership().id()).toList());
+        var activity = reader.latestActivity(userId, result.items().stream().map(GroupResponse::id).toList());
+        var items = result.items().stream().map(g -> new OverviewItem(g,
+                amounts.getOrDefault(g.myMembership().id(), BigDecimal.ZERO), activity.get(g.id()))).toList();
+        return new PageResponse<>(items, result.page(), result.size(), result.totalElements(), result.totalPages());
+    }
 
     public Activity activity(long userId, long groupId, Instant beforeTime, Integer beforeSource, Long beforeId, int size) {
         boolean cursor = beforeTime != null && beforeSource != null && beforeId != null;

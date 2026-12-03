@@ -6,6 +6,8 @@ import com.moneymanager.common.exception.ErrorCode;
 import com.moneymanager.personal.dto.PersonalDebtPaymentRequest;
 import com.moneymanager.personal.dto.PersonalDebtResponses.PersonalDebtDetail;
 import com.moneymanager.personal.dto.PersonalDebtResponses.PersonalDebtPage;
+import com.moneymanager.personal.dto.PersonalDebtResponses.PersonalDebt;
+import com.moneymanager.personal.dto.PersonalDebtResponses.DebtEventPage;
 import com.moneymanager.personal.service.PersonalDebtService;
 import com.moneymanager.transaction.service.FinancialIdempotencyStore.StoredResponse;
 import org.springframework.http.HttpStatus;
@@ -34,6 +36,17 @@ public class PersonalDebtController {
     @GetMapping("/{debtRef}")
     public ApiResponse<PersonalDebtDetail> get(@AuthenticationPrincipal Long userId, @PathVariable String debtRef) {
         return ApiResponse.success(debts.get(requireUserId(userId), debtRef));
+    }
+
+    @GetMapping("/{debtRef}/summary")
+    public ApiResponse<PersonalDebt> summary(@AuthenticationPrincipal Long userId, @PathVariable String debtRef) {
+        return ApiResponse.success(debts.summary(requireUserId(userId), debtRef));
+    }
+
+    @GetMapping("/{debtRef}/history")
+    public ApiResponse<DebtEventPage> history(@AuthenticationPrincipal Long userId, @PathVariable String debtRef,
+            @RequestParam(defaultValue = "0") int page, @RequestParam(defaultValue = "20") int size) {
+        return ApiResponse.success(debts.history(requireUserId(userId), debtRef, page, size));
     }
 
     /** Returns the stored envelope verbatim so the first response and every replay are byte-identical. */

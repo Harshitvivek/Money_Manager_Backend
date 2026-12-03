@@ -100,6 +100,10 @@ class GroupBusinessExpenseTests {
         JsonNode ownBalance = data(mvc.perform(get(GROUPS + "/" + groupId + "/balances/mine")
                 .header("Authorization", bob.bearer())).andExpect(status().isOk()));
         assertThat(ownBalance.path("netOutstanding").decimalValue()).isEqualByComparingTo("1000.00");
+        JsonNode overview = data(mvc.perform(get(GROUPS + "/overview")
+                .header("Authorization", bob.bearer())).andExpect(status().isOk()));
+        assertThat(overview.path("items").get(0).path("netOutstanding").decimalValue()).isEqualByComparingTo("1000.00");
+        assertThat(overview.path("items").get(0).path("latestActivity").path("kind").stringValue()).isEqualTo("CREATED");
 
         JsonNode expense = data(mvc.perform(get(GROUPS + "/" + groupId + "/expenses/" + id)
                 .header("Authorization", carol.bearer())).andExpect(status().isOk()));

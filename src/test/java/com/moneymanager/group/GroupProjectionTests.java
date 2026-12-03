@@ -574,7 +574,15 @@ class GroupProjectionTests {
         JsonNode ownBalance = data(mvc.perform(get(GROUPS + "/" + group + "/balances/mine")
                 .header("Authorization", alice.bearer())).andExpect(status().isOk()));
         assertThat(ownBalance.path("netOutstanding").decimalValue()).isEqualByComparingTo("600.00");
+        JsonNode overview = data(mvc.perform(get(GROUPS + "/overview")
+                .header("Authorization", alice.bearer())).andExpect(status().isOk()));
+        assertThat(overview.path("items").get(0).path("group").path("id").longValue()).isEqualTo(group);
+        assertThat(overview.path("items").get(0).path("netOutstanding").decimalValue()).isEqualByComparingTo("600.00");
+        assertThat(overview.path("items").get(0).path("latestActivity").path("kind").stringValue()).isEqualTo("SETTLEMENT");
         Actor outsider = actor("charlie");
+        JsonNode outsiderOverview = data(mvc.perform(get(GROUPS + "/overview")
+                .header("Authorization", outsider.bearer())).andExpect(status().isOk()));
+        assertThat(outsiderOverview.path("items").size()).isZero();
         mvc.perform(get(GROUPS + "/" + group + "/financial-activity")
                 .header("Authorization", outsider.bearer())).andExpect(status().isNotFound());
         long memberRevision = jdbc.queryForObject("SELECT revision FROM group_memberships WHERE id=?", Long.class, b);
@@ -586,6 +594,18 @@ class GroupProjectionTests {
         assertThat(former.path("items").size()).isEqualTo(4);
         assertThat(former.path("items").get(2).path("amount").isNull()).isTrue();
         assertThat(former.path("items").get(2).path("myShare").decimalValue()).isEqualByComparingTo("700.00");
+        JsonNode formerOverview = data(mvc.perform(get(GROUPS + "/overview")
+                .header("Authorization", bob.bearer())).andExpect(status().isOk()));
+        assertThat(formerOverview.path("items").get(0).path("netOutstanding").decimalValue()).isEqualByComparingTo("-600.00");
+        assertThat(formerOverview.path("items").get(0).path("latestActivity").path("kind").stringValue()).isEqualTo("SETTLEMENT");
+        Map<String, Object> privateToActiveMembers = GroupExpenseTests.expense(groupRevision(group), "100.00", "EXACT",
+                List.of(Map.of("membershipId", a, "amount", new BigDecimal("100.00"))));
+        privateToActiveMembers.put("description", "Later private-to-group expense");
+        send(post(GROUPS + "/" + group + "/expenses"), alice, "later-expense", privateToActiveMembers)
+                .andExpect(status().isCreated());
+        JsonNode formerAfter = data(mvc.perform(get(GROUPS + "/overview")
+                .header("Authorization", bob.bearer())).andExpect(status().isOk()));
+        assertThat(formerAfter.path("items").get(0).path("latestActivity").path("kind").stringValue()).isEqualTo("SETTLEMENT");
     }
 
     @Test

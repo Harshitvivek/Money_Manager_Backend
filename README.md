@@ -12,6 +12,10 @@ Java 21, Spring Boot 4, and Maven are required. The deployment image uses
 Eclipse Temurin 21; Java 17 cannot run this application. Use only a verified
 disposable database for development and tests.
 
+The personal debt detail screen uses the owner-scoped summary and paged history
+reads documented in [API.md](API.md#personal-debts). Deploy the backend before
+the frontend that uses them; the existing detail endpoint remains available.
+
 ## Configuration
 
 - Set `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, and `JWT_SECRET` explicitly. There are no usable datasource or signing-key defaults. Do not embed credentials in the JDBC URL, which drivers may log. The key must be at least 32 UTF-8 bytes, have at least eight distinct characters, and not repeat a shorter pattern. Generate it with a cryptographically secure random generator (for example, encode 48 random bytes as Base64) and store it directly in an approved secret store. Length and pattern checks cannot prove randomness; never use a password, example, or predictable phrase.

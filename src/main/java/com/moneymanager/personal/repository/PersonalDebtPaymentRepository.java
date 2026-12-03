@@ -17,4 +17,9 @@ public interface PersonalDebtPaymentRepository extends JpaRepository<PersonalDeb
     @Query("select payment from PersonalDebtPayment payment where payment.user.id = :userId "
             + "and payment.origin.id = :originId order by payment.id")
     List<PersonalDebtPayment> findForOrigin(@Param("userId") Long userId, @Param("originId") Long originId);
+
+    @Query("select payment from PersonalDebtPayment payment where payment.user.id = :userId "
+            + "and payment.origin.id = :originId and payment.event.id in :eventIds")
+    List<PersonalDebtPayment> findForEvents(@Param("userId") Long userId, @Param("originId") Long originId,
+                                            @Param("eventIds") Collection<Long> eventIds);
 }

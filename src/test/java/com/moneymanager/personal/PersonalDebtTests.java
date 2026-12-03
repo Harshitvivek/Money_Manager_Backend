@@ -95,6 +95,14 @@ class PersonalDebtTests {
         assertThat(first.path("debt").path("amount").decimalValue()).isEqualByComparingTo("1000.00");
         assertBalance(bank, "1700");
         assertBalance(friend, "-700");
+        mvc.perform(get(DEBTS + "/" + debtRef + "/summary").header("Authorization", bearer))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.signedOutstanding").value(-700.00))
+                .andExpect(jsonPath("$.data.revision").value(1));
+        mvc.perform(get(DEBTS + "/" + debtRef + "/summary").header("Authorization", otherBearer))
+                .andExpect(status().isNotFound());
+        mvc.perform(get(DEBTS + "/" + debtRef + "/history").header("Authorization", otherBearer))
+                .andExpect(status().isNotFound());
+        verify(debtEvents, never()).findForOrigin(anyLong(), anyLong());
 
         JsonNode second = data(pay(bearer, "pay-700", debtRef, payment(1, "700.00", bank, "2026-12-02")).andExpect(status().isCreated()));
         assertThat(second.path("debt").path("signedOutstanding").decimalValue()).isEqualByComparingTo("0.00");
@@ -103,6 +111,18 @@ class PersonalDebtTests {
         assertBalance(friend, "0");
         pay(bearer, "pay-more", debtRef, payment(2, "1.00", bank, "2026-12-03")).andExpect(status().isConflict())
                 .andExpect(jsonPath("$.errorCode").value("REPAYMENT_EXCEEDS_OUTSTANDING"));
+
+        mvc.perform(get(DEBTS + "/" + debtRef + "/history").header("Authorization", bearer).param("size", "1"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.totalElements").value(3))
+                .andExpect(jsonPath("$.data.totalPages").value(3))
+                .andExpect(jsonPath("$.data.items[0].eventKind").value("ORIGIN"));
+        mvc.perform(get(DEBTS + "/" + debtRef + "/history").header("Authorization", bearer).param("page", "1").param("size", "1"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].paymentId").value(first.path("paymentId").asLong()));
+        mvc.perform(get(DEBTS + "/" + debtRef + "/history").header("Authorization", bearer).param("page", "3").param("size", "1"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items.length()").value(0));
+        mvc.perform(get(DEBTS + "/" + debtRef + "/history").header("Authorization", bearer).param("size", "101"))
+                .andExpect(status().isBadRequest());
+        verify(debtEvents, never()).findForOrigin(anyLong(), anyLong());
 
         assertMonth("11", "1000.00", 1);
         assertMonth("12", "0", 0);

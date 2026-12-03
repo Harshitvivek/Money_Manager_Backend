@@ -103,6 +103,7 @@ Shared expenses, positions and balances are documented in [Group shared expenses
 
 ### Groups
 - `GET /api/v1/groups?page=&size=` — the caller's groups (any membership status), newest membership first.
+- `GET /api/v1/groups/overview?page=&size=` — the same paged memberships and ordering, with each `items` entry shaped as `{"group": GroupResponse, "netOutstanding": 0.00, "latestActivity":{"kind":"CREATED"|"CORRECTED"|"REVERSED"|"SETTLEMENT","status":"…","description":"…"|null,"createdAt":"…"}|null}`. The net is the caller's own group balance (positive is owed to them, negative is owed by them), including former memberships. It is not a settlement instruction and may net opposing obligations. Latest financial activity follows the same current/former-member visibility as the group financial feed. No personal account data is returned.
 - `POST /api/v1/groups` — requires `Idempotency-Key`; body exactly `{"name":"Goa trip","description":"…"|null,"type":"SHARED_EXPENSES"|"BUSINESS_EXPENSES","currency":"INR"}`; `201`. The caller becomes the active `OWNER`. Invalid type → `400 INVALID_GROUP_TYPE`; any currency other than `INR` → `400 INVALID_CURRENCY`. Same key and body replays the stored `201`; same key, different body → `409 IDEMPOTENCY_PAYLOAD_MISMATCH`. Name 1–100 characters after trimming; description up to 500 or `null`.
 - `GET /api/v1/groups/{groupId}` — any current or former member.
 - `PATCH /api/v1/groups/{groupId}` — owner/admin; `{"expectedRevision":n,"name"?:"…","description"?:"…"|null}` (at least one). Type and currency are immutable (sending them → `400`).
@@ -781,6 +782,8 @@ preview reflects the state at read time; the write re-validates under lock and r
 ## Personal debts
 - `GET /api/v1/personal-debts?personAccountId=&status=OPEN|SETTLED&originKind=DIRECT|GROUP|LEGACY_LOAN&page=0&size=20`
 - `GET /api/v1/personal-debts/{debtRef}` owner only; `404 PERSONAL_DEBT_NOT_FOUND` for foreign/unknown/malformed refs
+- `GET /api/v1/personal-debts/{debtRef}/summary` returns only `PersonalDebt`, owner only.
+- `GET /api/v1/personal-debts/{debtRef}/history?page=0&size=20` returns `{items, page, size, totalElements, totalPages}`; items have the same shape as detail's `history`, ordered by position revision then event ID. Owner only; page ≥ 0, size 1–100.
 - `POST /api/v1/personal-debts/{debtRef}/payments` requires `Idempotency-Key`; returns `201`
 
 The list merges direct debts from personal operations (`debtRef` `origin:<id>`) with posted, unreversed legacy

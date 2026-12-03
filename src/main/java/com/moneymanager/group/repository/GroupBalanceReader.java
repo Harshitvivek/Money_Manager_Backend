@@ -105,6 +105,24 @@ public class GroupBalanceReader {
                 """, groupId, memberIds);
     }
 
+    public Map<Long, BigDecimal> netForMemberships(List<Long> groupIds, List<Long> memberIds) {
+        if (memberIds.isEmpty()) return Map.of();
+        Map<Long, BigDecimal> result = new HashMap<>();
+        jdbc.query("""
+                select member_id, sum(amount) as amount from (
+                    select debtor_membership_id as member_id, -sum(amount) as amount
+                    from group_financial_events where group_id in (:groupIds) and debtor_membership_id in (:memberIds)
+                    group by debtor_membership_id
+                    union all
+                    select creditor_membership_id as member_id, sum(amount) as amount
+                    from group_financial_events where group_id in (:groupIds) and creditor_membership_id in (:memberIds)
+                    group by creditor_membership_id
+                ) member_events group by member_id
+                """, new MapSqlParameterSource("memberIds", memberIds).addValue("groupIds", groupIds),
+                rs -> { result.put(rs.getLong("member_id"), rs.getBigDecimal("amount")); });
+        return result;
+    }
+
     public BusinessTotals businessTotals(Long groupId) {
         return jdbc.queryForObject("""
                 select coalesce(sum(case when signed_amount > 0 then signed_amount else 0 end), 0) as liability,

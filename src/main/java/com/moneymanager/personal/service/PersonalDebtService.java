@@ -34,6 +34,7 @@ import java.util.Map;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
 import org.springframework.http.HttpStatus;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -125,6 +126,35 @@ public class PersonalDebtService {
                         event.getEffectiveDate(), event.getCreatedAt()))
                 .toList();
         return new PersonalDebtDetail(debt(userId, origin), history);
+    }
+
+    @Transactional(readOnly = true)
+    public PersonalDebt summary(Long userId, String debtRef) {
+        Long originId = originId(debtRef);
+        PersonalDebtOrigin origin = origins.findForUser(userId, originId).orElseThrow(PersonalDebtService::notFound);
+        return debt(userId, origin);
+    }
+
+    @Transactional(readOnly = true)
+    public DebtEventPage history(Long userId, String debtRef, int page, int size) {
+        if (page < 0 || size < 1 || size > 100)
+            throw validation("page", "Page must be at least 0 and size between 1 and 100");
+        Long originId = originId(debtRef);
+        origins.findForUser(userId, originId).orElseThrow(PersonalDebtService::notFound);
+        var result = events.findPageForOrigin(userId, originId, PageRequest.of(page, size));
+        Map<Long, Long> paymentByEvent = new HashMap<>();
+        if (!result.isEmpty()) {
+            List<Long> eventIds = result.getContent().stream().map(PersonalDebtEvent::getId).toList();
+            payments.findForEvents(userId, originId, eventIds)
+                    .forEach(payment -> paymentByEvent.put(payment.getEvent().getId(), payment.getId()));
+        }
+        List<DebtEvent> history = result.getContent().stream()
+                .map(event -> new DebtEvent(event.getEventKind(), event.getSignedAmount(), event.getPositionRevision(),
+                        event.getOperationRevision(), event.getTransaction().getId(), paymentByEvent.get(event.getId()),
+                        event.getEffectiveDate(), event.getCreatedAt()))
+                .toList();
+        return new DebtEventPage(history, result.getNumber(), result.getSize(),
+                result.getTotalElements(), result.getTotalPages());
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)

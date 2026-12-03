@@ -34,6 +34,8 @@ public final class PersonalDebtResponses {
 
     public record PersonalDebtDetail(PersonalDebt debt, List<DebtEvent> history) {}
 
+    public record DebtEventPage(List<DebtEvent> items, int page, int size, long totalElements, int totalPages) {}
+
     public record DebtPaymentResponse(Long paymentId, String debtRef, Long transactionId, DebtPaymentDirection direction,
                                       BigDecimal amount, Long moneyAccountId, Long personAccountId,
                                       LocalDate transactionDate, String description, int positionRevision,

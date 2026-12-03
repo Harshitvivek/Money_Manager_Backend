@@ -92,8 +92,12 @@ public class GroupViews {
     }
 
     public GroupResponse group(ExpenseGroup group, GroupMembership mine) {
+        return group(group, mine, people(mine == null ? List.of() : List.of(mine.getUserId())));
+    }
+
+    public GroupResponse group(ExpenseGroup group, GroupMembership mine, People people) {
         return new GroupResponse(group.getId(), group.getName(), group.getDescription(), group.getGroupType(),
-                group.getCurrency(), group.getStatus(), group.getRevision(), mine == null ? null : membership(mine),
+                group.getCurrency(), group.getStatus(), group.getRevision(), membership(mine, people),
                 group.getCreatedAt(), group.getUpdatedAt(), group.getArchivedAt());
     }
 

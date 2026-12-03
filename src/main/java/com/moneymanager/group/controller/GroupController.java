@@ -12,6 +12,8 @@ import com.moneymanager.group.dto.GroupDtos.MembershipChange;
 import com.moneymanager.group.dto.GroupDtos.MembershipResponse;
 import com.moneymanager.group.dto.GroupDtos.PageResponse;
 import com.moneymanager.group.service.GroupService;
+import com.moneymanager.group.service.GroupWorkspaceService;
+import com.moneymanager.group.service.GroupWorkspaceService.OverviewItem;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -32,15 +34,23 @@ import tools.jackson.databind.JsonNode;
 @RequestMapping("/api/v1/groups")
 public class GroupController {
     private final GroupService groups;
+    private final GroupWorkspaceService workspace;
 
-    public GroupController(GroupService groups) {
+    public GroupController(GroupService groups, GroupWorkspaceService workspace) {
         this.groups = groups;
+        this.workspace = workspace;
     }
 
     @GetMapping
     public ApiResponse<PageResponse<GroupResponse>> list(@AuthenticationPrincipal Long userId,
             @RequestParam(required = false) Integer page, @RequestParam(required = false) Integer size) {
         return ApiResponse.success(groups.list(user(userId), page(page, size)));
+    }
+
+    @GetMapping("/overview")
+    public ApiResponse<PageResponse<OverviewItem>> overview(@AuthenticationPrincipal Long userId,
+            @RequestParam(required = false) Integer page, @RequestParam(required = false) Integer size) {
+        return ApiResponse.success(workspace.overview(user(userId), page(page, size)));
     }
 
     /** {@code Idempotency-Key} is required; a same-key retry replays the stored {@code 201} response. */

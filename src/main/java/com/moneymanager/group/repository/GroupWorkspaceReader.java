@@ -6,6 +6,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
@@ -28,6 +30,39 @@ public class GroupWorkspaceReader {
     public record PositionEvent(long id, String type, Long expenseId, Long expenseRevision, Long settlementId,
                                 Long debtorMembershipId, Long creditorMembershipId, BigDecimal amount, Instant createdAt) {}
     public record Decision(long id, String kind, long settlementId, long positionId, BigDecimal amount, Instant createdAt) {}
+    public record LatestActivity(String kind, String status, String description, Instant createdAt) {}
+
+    public Map<Long, LatestActivity> latestActivity(long userId, List<Long> groupIds) {
+        if (groupIds.isEmpty()) return Map.of();
+        Map<Long, LatestActivity> result = new HashMap<>();
+        jdbc.query("""
+                select group_id, event_kind, event_status, description, created_at from (
+                    select events.*, row_number() over (partition by group_id
+                        order by created_at desc, source desc, event_id desc) as row_num
+                    from (
+                        select r.group_id, r.id as event_id, 1 as source, r.change_kind as event_kind,
+                            r.status as event_status, r.description, r.created_at
+                        from group_expense_revisions r
+                        join group_memberships m on m.group_id = r.group_id and m.user_id = :userId
+                        where r.group_id in (:groupIds) and (m.status = 'ACTIVE' or r.author_membership_id = m.id
+                            or exists (select 1 from group_expense_allocations a
+                                where a.expense_id = r.expense_id and a.membership_id = m.id))
+                        union all
+                        select s.group_id, t.id as event_id, 2 as source, 'SETTLEMENT' as event_kind,
+                            t.to_state as event_status, s.description, t.created_at
+                        from group_settlement_transitions t
+                        join group_settlements s on s.id = t.settlement_id and s.group_id = t.group_id
+                        join group_memberships m on m.group_id = s.group_id and m.user_id = :userId
+                        where s.group_id in (:groupIds) and (m.status = 'ACTIVE'
+                            or s.debtor_membership_id = m.id or s.creditor_membership_id = m.id
+                            or s.proposer_membership_id = m.id or s.responded_by_membership_id = m.id)
+                    ) events
+                ) ranked where row_num = 1
+                """, new MapSqlParameterSource("userId", userId).addValue("groupIds", groupIds),
+                rs -> { result.put(rs.getLong("group_id"), new LatestActivity(rs.getString("event_kind"),
+                        rs.getString("event_status"), rs.getString("description"), rs.getTimestamp("created_at").toInstant())); });
+        return result;
+    }
 
     public Page<PositionEvent> positionActivity(long groupId, long positionId, Pageable page) {
         var params = new MapSqlParameterSource("groupId", groupId).addValue("positionId", positionId)
