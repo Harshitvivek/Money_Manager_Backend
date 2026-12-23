@@ -46,14 +46,11 @@ class MoneyManagerApplicationTests {
     }
 
     @Test
-    void healthIsPublicAndUsesTheSuccessEnvelope() throws Exception {
+    void healthIsPublicAndReturnsOnlySuccess() throws Exception {
         mockMvc.perform(get("/api/v1/health"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.success").value(true))
-                .andExpect(jsonPath("$.message").value("Operation completed successfully"))
-                .andExpect(jsonPath("$.data.status").value("UP"))
-                .andExpect(jsonPath("$.data.timestamp").isNotEmpty())
-                .andExpect(jsonPath("$.timestamp", matchesPattern(".*T.*Z")));
+                .andExpect(jsonPath("$.length()").value(1));
     }
 
     @Test
