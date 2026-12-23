@@ -327,11 +327,9 @@ public class TransactionService {
         Long category = request.getCategoryId();
         switch (type) {
             case EXPENSE, LEND -> {
-                if (source == null) throw error(HttpStatus.BAD_REQUEST, ErrorCode.MONEY_ACCOUNT_REQUIRED, "Source money account is required");
                 if (destination != null) throw error(HttpStatus.BAD_REQUEST, ErrorCode.INVALID_DESTINATION_ACCOUNT, "Destination account is not allowed");
             }
             case INCOME, BORROW -> {
-                if (destination == null) throw error(HttpStatus.BAD_REQUEST, ErrorCode.MONEY_ACCOUNT_REQUIRED, "Destination money account is required");
                 if (source != null) throw error(HttpStatus.BAD_REQUEST, ErrorCode.INVALID_SOURCE_ACCOUNT, "Source account is not allowed");
             }
             case TRANSFER -> {
@@ -367,14 +365,18 @@ public class TransactionService {
     private Map<Long, BigDecimal> movements(CanonicalPayload payload) {
         Map<Long, BigDecimal> amounts = new LinkedHashMap<>();
         switch (payload.type()) {
-            case EXPENSE -> amounts.put(payload.source(), payload.amount().negate());
-            case INCOME -> amounts.put(payload.destination(), payload.amount());
+            case EXPENSE -> {
+                if (payload.source() != null) amounts.put(payload.source(), payload.amount().negate());
+            }
+            case INCOME -> {
+                if (payload.destination() != null) amounts.put(payload.destination(), payload.amount());
+            }
             case LEND -> {
-                amounts.put(payload.source(), payload.amount().negate());
+                if (payload.source() != null) amounts.put(payload.source(), payload.amount().negate());
                 amounts.put(payload.person(), payload.amount());
             }
             case BORROW -> {
-                amounts.put(payload.destination(), payload.amount());
+                if (payload.destination() != null) amounts.put(payload.destination(), payload.amount());
                 amounts.put(payload.person(), payload.amount().negate());
             }
             case TRANSFER -> {

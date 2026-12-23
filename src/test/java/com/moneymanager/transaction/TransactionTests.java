@@ -118,6 +118,52 @@ class TransactionTests {
     }
 
     @Test
+    void ordinaryTransactionsCanOmitMoneyAccountsButPersonAccountsRemainRequired() throws Exception {
+        long bank = account(bearer, "Bank", "MONEY", "BANK", "100");
+        long rahul = account(bearer, "Rahul", "PERSON", null, "0");
+        long amit = account(bearer, "Amit", "PERSON", null, "0");
+        long expenseCategory = category(bearer, "Food", "EXPENSE");
+        long incomeCategory = category(bearer, "Salary", "INCOME");
+
+        MvcResult expenseResult = create("expense-without-money", request("EXPENSE", "30", null, null, null, expenseCategory))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.data.sourceAccountId").doesNotExist())
+                .andReturn();
+        long expenseId = responseId(expenseResult);
+        create("income-without-money", request("INCOME", "20", null, null, null, incomeCategory))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.data.destinationAccountId").doesNotExist());
+        create("lend-without-money", request("LEND", "10", null, null, rahul, null))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.data.sourceAccountId").doesNotExist());
+        create("borrow-without-money", request("BORROW", "15", null, null, amit, null))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.data.destinationAccountId").doesNotExist());
+
+        assertBalance(bank, "100.00");
+        assertBalance(rahul, "10.00");
+        assertBalance(amit, "-15.00");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM account_entries", Integer.class)).isEqualTo(2);
+
+        update(expenseId, "expense-add-money", request("EXPENSE", "30", bank, null, null, expenseCategory))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.sourceAccountId").value(bank));
+        assertBalance(bank, "70.00");
+
+        update(expenseId, "expense-remove-money", request("EXPENSE", "30", null, null, null, expenseCategory))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.sourceAccountId").doesNotExist());
+        assertBalance(bank, "100.00");
+
+        create("lend-needs-person", request("LEND", "10", null, null, null, null))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("PERSON_ACCOUNT_REQUIRED"));
+        create("borrow-needs-person", request("BORROW", "10", null, null, null, null))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("PERSON_ACCOUNT_REQUIRED"));
+    }
+
+    @Test
     void insufficientFundsAndInvalidReferencesAreRejected() throws Exception {
         long bank = account(bearer, "Bank", "MONEY", "BANK", "100");
         long person = account(bearer, "Person", "PERSON", null, "0");
