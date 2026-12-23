@@ -11,6 +11,8 @@ import java.math.BigDecimal;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -47,6 +49,37 @@ class EndToEndFinancialFlowTests {
         jdbc.update("DELETE FROM pending_registrations");
         jdbc.update("DELETE FROM otp_verifications");
         jdbc.update("DELETE FROM users");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"12345", "abcde", "ABCDE", "!!!!!"})
+    void directRegistrationAndLoginAcceptFiveCharactersWithoutComplexityRules(String password) throws Exception {
+        mvc.perform(post("/api/v1/auth/register").contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("mobileNumber", MOBILE, "password", password,
+                                "confirmPassword", password))))
+                .andExpect(status().isCreated());
+        MvcResult csrfResult = mvc.perform(get("/api/v1/auth/csrf")).andExpect(status().isOk()).andReturn();
+        String csrf = mapper.readTree(csrfResult.getResponse().getContentAsString()).path("data").path("token").asText();
+        mvc.perform(post("/api/v1/auth/login").cookie(csrfResult.getResponse().getCookie("__Host-XSRF-TOKEN"))
+                        .header("X-CSRF-TOKEN", csrf).contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("mobileNumber", MOBILE, "password", password))))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    void directRegistrationEnforcesMinimumLengthAndPasswordEncoderByteLimit() throws Exception {
+        for (String password : java.util.List.of("1234", "a".repeat(73), "\u00e9".repeat(37))) {
+            mvc.perform(post("/api/v1/auth/register").contentType(MediaType.APPLICATION_JSON)
+                            .content(mapper.writeValueAsString(Map.of("mobileNumber", MOBILE, "password", password,
+                                    "confirmPassword", password))))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.errorCode").value("PASSWORD_WEAK"));
+        }
+        String password = "a".repeat(72);
+        mvc.perform(post("/api/v1/auth/register").contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("mobileNumber", MOBILE, "password", password,
+                                "confirmPassword", password))))
+                .andExpect(status().isCreated());
     }
 
     @Test

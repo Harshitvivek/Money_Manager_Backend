@@ -167,6 +167,10 @@ class AuthenticationTests {
             .andExpect(status().isBadRequest()).andExpect(jsonPath("$.errorCode").value("PASSWORD_WEAK"));
         jsonPost("/register/send-otp", Map.of("mobileNumber", MOBILE, "password", PASSWORD, "confirmPassword", NEW_PASSWORD))
             .andExpect(status().isBadRequest()).andExpect(jsonPath("$.errorCode").value("PASSWORD_MISMATCH"));
+        jsonPost("/register/send-otp", Map.of("mobileNumber", MOBILE, "password", "abcde", "confirmPassword", "abcde"))
+            .andExpect(status().isOk());
+        verify(sms.codes.get(MOBILE)).andExpect(status().isOk());
+        login("abcde", csrf()).andExpect(status().isOk());
         }
 
     @Test

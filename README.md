@@ -61,7 +61,7 @@ conflicting overrides and verify the actual target before starting.
 
 ## Authentication
 
-Register with `POST /api/v1/auth/register` using `mobileNumber`, `password`, and `confirmPassword`. A `201` means the account can log in immediately. The number is normalized but ownership is not verified; `mobileVerified` stays `false`. Passwords must contain at least 12 characters, an uppercase letter, a lowercase letter, and a digit, and must not exceed 72 UTF-8 bytes.
+Register with `POST /api/v1/auth/register` using `mobileNumber`, `password`, and `confirmPassword`. A `201` means the account can log in immediately. The number is normalized but ownership is not verified; `mobileVerified` stays `false`. New passwords must contain at least 5 characters, cannot be entirely whitespace, and must not exceed the password encoder's 72 UTF-8 byte limit. There are no uppercase, lowercase, digit, or special-character requirements. Registration, password changes, and password resets use the same policy.
 
 When `OTP_ENABLED=true`, direct registration is disabled and the `register/send-otp`, `register/resend-otp`, and `register/verify-otp` flow is used instead. Accounts created without verification cannot log in or refresh in OTP mode; plan a verification migration before switching an existing deployment back on. Without OTP, someone can register a number they do not own.
 
@@ -230,7 +230,7 @@ API inventory is in [API.md](API.md).
 Import [the Money Manager collection](postman/Money-Manager.postman_collection.json) into Postman. Use a disposable database or test account: the collection changes passwords and creates permanent financial history.
 
 1. Select a local Postman environment. Set `baseUrl` to the backend's **HTTPS origin** without `/api/v1` or a trailing slash. The default `https://localhost:8443` is an example, not a server started by Compose. Use a trusted TLS proxy or a TLS-enabled backend; plain HTTP cannot reliably exercise the Secure refresh and CSRF cookies. Leave Postman's cookie jar enabled.
-2. Set local values for `mobileNumber` (an unused E.164 number you control), `password`, and `changedPassword`. The two passwords must differ and each must have at least 12 characters, an uppercase letter, a lowercase letter, and a digit (maximum 72 UTF-8 bytes). Do not share the environment, tokens, passwords, or OTPs.
+2. Set local values for `mobileNumber` (an unused E.164 number you control), `password`, and `changedPassword`. The two passwords must differ and each must have at least 5 characters, cannot be entirely whitespace, and must not exceed 72 UTF-8 bytes. Do not share the environment, tokens, passwords, or OTPs.
 3. Use `OTP_ENABLED=false`. Run folder 01 for direct registration and checks that OTP endpoints are disabled, or skip it for an existing test account.
 4. Run folder 02 for login, refresh, and the financial workflow. It checks closing balances of 985 (bank), 25 (wallet), and 90 (contact).
    Authenticated requests send `X-Financial-Contract: 2`.

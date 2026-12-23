@@ -233,11 +233,13 @@ public class AuthService {
         if (!password.equals(confirmation)) {
             throw failure(HttpStatus.BAD_REQUEST, ErrorCode.PASSWORD_MISMATCH, "Passwords do not match");
         }
-        if (password.length() < 12 || password.getBytes(StandardCharsets.UTF_8).length > 72
-                || !password.matches("(?s).*[a-z].*") || !password.matches("(?s).*[A-Z].*")
-                || !password.matches("(?s).*[0-9].*")) {
+        if (password.length() < 5) {
             throw failure(HttpStatus.BAD_REQUEST, ErrorCode.PASSWORD_WEAK,
-                    "Password must be at least 12 characters and include uppercase, lowercase, and a digit");
+                    "Password must be at least 5 characters");
+        }
+        if (password.getBytes(StandardCharsets.UTF_8).length > 72) {
+            throw failure(HttpStatus.BAD_REQUEST, ErrorCode.PASSWORD_WEAK,
+                    "Password must not exceed 72 UTF-8 bytes");
         }
     }
 
